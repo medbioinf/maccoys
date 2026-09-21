@@ -1,7 +1,6 @@
 use thiserror::Error;
-use xcorrrs::error::Error as XcorrError;
 
-use super::storage_error::StorageError;
+use super::{precursor_error::PrecursorValidationError, storage_error::StorageError};
 
 #[derive(Error, Debug)]
 pub enum IdentificationError {
@@ -25,6 +24,8 @@ pub enum IdentificationError {
     WriteCometConfigFileError(std::io::Error),
     #[error("Could not convert FASTA to UTF-8, invalid bytes found:\n\t{0}")]
     FastaToUtf8Error(std::string::FromUtf8Error),
+    #[error("Error during msamanda scoring:\n\t{0}")]
+    MsAmanda(Box<mzscoring::msamanda::score::Error>),
     #[error("Could not convert mzML to UTF-8, invalid bytes found:\n\t{0}")]
     MzMlToUtf8Error(std::string::FromUtf8Error),
     #[error("Could not create thread pool for identification:\n\t{0}")]
@@ -35,11 +36,7 @@ pub enum IdentificationError {
     ArcIntoError(String),
     // Saving the error as string avoid some send+sync issues with boxed dyn errors
     #[error("Error during xcorring:\n\t{0}")]
-    XcorrError(String),
-}
-
-impl From<XcorrError> for IdentificationError {
-    fn from(e: XcorrError) -> Self {
-        IdentificationError::XcorrError(e.to_string())
-    }
+    XcorrError(Box<mzscoring::xcorr::error::Error>),
+    #[error("Invalid precursor:\n\t{0}")]
+    InvalidPrecursor(PrecursorValidationError),
 }

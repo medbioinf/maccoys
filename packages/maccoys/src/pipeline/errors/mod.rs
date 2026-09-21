@@ -8,6 +8,8 @@ pub mod indexing_error;
 pub mod message_error;
 /// Errors shared bewtween tasks
 pub mod pipeline_error;
+/// Precursor validation errors
+pub mod precursor_error;
 /// Errors related to the publication task
 pub mod publication_error;
 /// Errors related to the queue

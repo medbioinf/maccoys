@@ -10,6 +10,7 @@ use macpepdb::{
     post_translational_modification::{PTMCollection, PostTranslationalModification},
 };
 use metrics::counter;
+use mzdata::spectrum::{IonProperties, SpectrumLike};
 use tracing::{debug, error, info};
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
             StandaloneSearchSpaceGenerationConfiguration, SEARCH_SPACE_GENERATION_QUEUE_KEY,
         },
         errors::{
-            pipeline_error::PipelineError,
+            pipeline_error::PipelineError, precursor_error::require_single_ion_with_charge,
             search_space_generation_error::SearchSpaceGenerationError,
         },
         messages::{
@@ -352,7 +353,7 @@ where
             message.uuid(),
             message.ms_run_name(),
             message.spectrum_id(),
-            message.precursors().len()
+            message.spectrum().precursor_count()
         );
 
         if self.last_search_uuid != *message.uuid() {
@@ -416,10 +417,25 @@ where
         let metrics_counter_name = self.metrics_counter_name.clone();
 
         // Generate the search space for each precursor
-        'precursor_loop: for precursor in message.precursors() {
+        'precursor_loop: for precursor in message.spectrum().precursor_iter() {
             let now = std::time::Instant::now();
 
-            let mass = mass_to_int(precursor.to_dalton());
+            let (ion, charge) = match require_single_ion_with_charge(precursor) {
+                Ok(ion_and_charge) => ion_and_charge,
+                Err(e) => {
+                    let error_message = message.to_error_message_with_precursor(
+                        SearchSpaceGenerationError::InvalidPrecursor(e).into(),
+                        precursor.clone(),
+                    );
+                    error!("{}", &error_message);
+                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                    continue 'precursor_loop;
+                }
+            };
+            let mz = ion.mz();
+            let charge = charge as u8;
+
+            let mass = mass_to_int(macpepdb::mass::mass_to_charge_to_dalton(mz, charge));
 
             let mut search_space = InMemorySearchSpace::new();
 
@@ -478,8 +494,8 @@ where
                 message.uuid(),
                 message.ms_run_name(),
                 message.spectrum_id(),
-                precursor.mz(),
-                precursor.charge(),
+                mz,
+                charge,
                 search_space.len(),
             );
 
@@ -494,7 +510,10 @@ where
                 .increase_stage_count(COUNTER_PREFIX, message.uuid())
                 .await
             {
-                error!("Error increasing search space generation stage count: {:?}", e);
+                error!(
+                    "Error increasing search space generation stage count: {:?}",
+                    e
+                );
             }
 
             // sending metrics

@@ -73,3 +73,9 @@ impl From<serde_json::Error> for WebError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{:?}", err))
     }
 }
+
+impl From<postcard::Error> for WebError {
+    fn from(err: postcard::Error) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{:?}", err))
+    }
+}

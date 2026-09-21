@@ -1,4 +1,4 @@
-use std::{io::BufReader, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use crate::{
     pipeline::utils::{get_ms_run_index_path, get_ms_run_mzml_path},
@@ -10,14 +10,14 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use dihardts_omicstools::{
-    mass_spectrometry::spectrum::{SimpleMsNSpectrum, Spectrum},
-    proteomics::io::mzml::{index::Index, reader::Reader as MzMlReader},
-};
 use maccoys_exchange_entities::results_api::{
     MsRun as MsRunResponse, Search as SearchResponse, Spectrum as SpectrumResponse,
 };
-use tokio::fs::read_to_string;
+use mzdata::{
+    io::{MZFileReader, OffsetIndex, SpectrumSource},
+    spectrum::SpectrumLike,
+    MZReader,
+};
 
 pub struct ResultController;
 
@@ -87,7 +87,10 @@ impl ResultController {
                 .into_response());
         }
 
-        let ms_run_index = Index::from_json(&read_to_string(ms_run_dir.join("index.json")).await?)?;
+        let ms_run_index_compressed =
+            tokio::fs::read(results_dir.join(get_ms_run_index_path(&uuid, &ms_run))).await?;
+        let ms_run_index_postcard = zstd::decode_all(ms_run_index_compressed.as_slice())?;
+        let ms_run_index = postcard::from_bytes::<OffsetIndex>(&ms_run_index_postcard)?;
 
         Ok((
             StatusCode::NOT_FOUND,
@@ -95,7 +98,6 @@ impl ResultController {
                 uuid,
                 ms_run,
                 ms_run_index
-                    .get_spectra()
                     .keys()
                     .map(|s| s.to_string())
                     .collect::<Vec<String>>(),
@@ -135,21 +137,24 @@ impl ResultController {
         }
 
         // Get spectrum from mzML file
-        let ms_run_index = Index::from_json(&read_to_string(&ms_run_index_path).await?)?;
-        let mut mzml_bytes_reader = BufReader::new(match std::fs::File::open(run_mzml_path) {
-            Ok(file) => file,
+        let ms_run_index_compressed = tokio::fs::read(&ms_run_index_path).await?;
+        let ms_run_index_postcard = zstd::decode_all(ms_run_index_compressed.as_slice())?;
+        let ms_run_index = postcard::from_bytes::<OffsetIndex>(&ms_run_index_postcard)?;
+
+        let mut mzml_file = match MZReader::open_path(&run_mzml_path) {
+            Ok(reader) => reader,
             Err(err) => {
                 return Err(WebError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("Failed to open mzML file: {}", err),
                 ))
             }
-        });
-        let mut mzml_file =
-            MzMlReader::read_pre_indexed(&mut mzml_bytes_reader, ms_run_index, None, false)?;
-        let spectrum = match mzml_file.get_spectrum(&spectrum_id) {
-            Ok(spectrum) => spectrum,
-            Err(_) => {
+        };
+        mzml_file.set_index(ms_run_index);
+
+        let spectrum = match mzml_file.get_spectrum_by_id(&spectrum_id) {
+            Some(spectrum) => spectrum,
+            None => {
                 return Err(WebError::new(
                     StatusCode::NOT_FOUND,
                     "Spectrum not found in ms run".to_string(),
@@ -157,23 +162,13 @@ impl ResultController {
             }
         };
 
-        let spectrum: SimpleMsNSpectrum = match SimpleMsNSpectrum::try_from(spectrum) {
-            Ok(spectrum) => spectrum,
-            Err(err) => {
-                return Err(WebError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to convert spectrum: {}", err),
-                ))
-            }
-        };
+        let (mz, intensity): (Vec<f64>, Vec<f64>) = spectrum
+            .peaks()
+            .iter()
+            .map(|peak| (peak.mz, peak.intensity as f64))
+            .unzip();
 
-        let response = SpectrumResponse::new(
-            uuid,
-            ms_run,
-            spectrum_id,
-            spectrum.get_mz().clone(),
-            spectrum.get_intensity().clone(),
-        );
+        let response = SpectrumResponse::new(uuid, ms_run, spectrum_id, mz, intensity);
 
         Ok((StatusCode::OK, serde_json::to_string(&response)?).into_response())
     }

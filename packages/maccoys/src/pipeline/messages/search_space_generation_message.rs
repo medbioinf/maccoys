@@ -1,13 +1,15 @@
 use std::{io::Cursor, path::PathBuf};
 
-use ndarray::Array1;
+use mzdata::{
+    spectrum::{IonProperties, Precursor, PrecursorSelection, SpectrumLike},
+    Spectrum,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     pipeline::{
         errors::pipeline_error::PipelineError, messages::publication_message::PublicationMessage,
     },
-    precursor::Precursor,
     search_space::search_space_generator::InMemorySearchSpace,
 };
 
@@ -20,7 +22,7 @@ const ID_PREFIX: &str = "maccoys_search_space_generation_message";
 
 /// Search space generation message
 ///
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchSpaceGenerationMessage {
     /// Search uuid
     uuid: String,
@@ -28,32 +30,19 @@ pub struct SearchSpaceGenerationMessage {
     ms_run_name: String,
     /// Spectrum ID
     spectrum_id: String,
-    /// m/z
-    mz_list: Array1<f64>,
-    /// Intensity
-    intensity_list: Array1<f64>,
-    /// Precursor Vec<(m/z, charge)> used for generating the search space
-    precursors: Vec<Precursor>,
+    /// Spectrum
+    spectrum: Spectrum,
 }
 
 impl SearchSpaceGenerationMessage {
     /// Create a new search space generation message
     ///
-    pub fn new(
-        uuid: String,
-        ms_run_name: String,
-        spectrum_id: String,
-        mz_list: Array1<f64>,
-        intensity_list: Array1<f64>,
-        precursors: Vec<Precursor>,
-    ) -> Self {
+    pub fn new(uuid: String, ms_run_name: String, spectrum_id: String, spectrum: Spectrum) -> Self {
         Self {
             uuid,
             ms_run_name,
             spectrum_id,
-            mz_list,
-            intensity_list,
-            precursors,
+            spectrum,
         }
     }
 
@@ -74,22 +63,8 @@ impl SearchSpaceGenerationMessage {
         &self.spectrum_id
     }
 
-    /// Get the m/z list
-    ///
-    pub fn mz_list(&self) -> &Array1<f64> {
-        &self.mz_list
-    }
-
-    /// Get the intensity list
-    ///
-    pub fn intensity_list(&self) -> &Array1<f64> {
-        &self.intensity_list
-    }
-
-    /// Get the precursors (m/z, charge) used for generating the search space
-    ///
-    pub fn precursors(&self) -> &[Precursor] {
-        &self.precursors
+    pub fn spectrum(&self) -> &Spectrum {
+        &self.spectrum
     }
 
     /// Converts this into a IdenitificationMessage
@@ -103,13 +78,15 @@ impl SearchSpaceGenerationMessage {
         precursor: Precursor,
         search_space: InMemorySearchSpace,
     ) -> IdentificationMessage {
+        let mut spectrum = self.spectrum().clone();
+        spectrum.description.precursor.clear();
+        spectrum.add_precursor(precursor);
+
         IdentificationMessage::new(
             self.uuid.clone(),
             self.ms_run_name.clone(),
             self.spectrum_id.clone(),
-            self.mz_list.clone(),
-            self.intensity_list.clone(),
-            precursor,
+            spectrum,
             search_space,
         )
     }
@@ -170,19 +147,24 @@ impl IsMessage for SearchSpaceGenerationMessage {
     fn get_id(&self) -> String {
         let spectrum_characteristics_string = format!(
             "{}|{}|{}",
-            self.mz_list()
+            self.spectrum
+                .peaks()
                 .iter()
-                .map(|x| format!("{x}"))
+                .map(|p| format!("{}", p.mz))
                 .collect::<Vec<String>>()
                 .join(","),
-            self.intensity_list()
+            self.spectrum
+                .peaks()
                 .iter()
-                .map(|x| format!("{x}"))
+                .map(|p| format!("{}", p.intensity))
                 .collect::<Vec<String>>()
                 .join(","),
-            self.precursors()
-                .iter()
-                .map(|p| format!("{}:{}", p.mz(), p.charge()))
+            self.spectrum
+                .precursor_iter()
+                .map(|p| match p.ion() {
+                    Some(ion) => format!("{}:{}", ion.mz(), ion.charge().unwrap_or_default()),
+                    None => String::new(),
+                })
                 .collect::<Vec<String>>()
                 .join(","),
         );

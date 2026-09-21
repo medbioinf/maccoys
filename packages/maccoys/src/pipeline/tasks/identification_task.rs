@@ -5,12 +5,13 @@ use std::{
 };
 
 use metrics::counter;
+use mzdata::{spectrum::Precursor, Spectrum};
+use mzscoring::xcorr::{
+    configuration::FinalizedConfiguration as FinalizedXcorrConfiguration, fast_xcorr::FastXcorr,
+};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tokio::fs::create_dir_all;
 use tracing::{error, info};
-use xcorrrs::{
-    configuration::FinalizedConfiguration as FinalizedXcorrConfiguration, fast_xcorr::FastXcorr,
-};
 
 use crate::{
     peptide_spectrum_match::PeptideSpectrumMatchCollection,
@@ -29,7 +30,6 @@ use crate::{
         storage::{PipelineStorage, RedisPipelineStorage},
         utils::create_metrics_file_path_on_precursor_level,
     },
-    precursor::Precursor,
     search_space::search_space_generator::InMemorySearchSpace,
 };
 
@@ -132,7 +132,6 @@ where
             metrics_counter_name: COUNTER_PREFIX.to_string(),
         }
     }
-
 }
 
 /// Standalone entrypoint used by the `maccoys pipeline identification` CLI command; always
@@ -253,27 +252,41 @@ where
         );
 
         if self.last_search_uuid != *message.uuid() {
-            self.current_search_params = match self.storage.get_search_parameters(message.uuid()).await {
-                Ok(Some(params)) => params,
-                Ok(None) => {
-                    let error_message = message
-                        .to_error_message(IdentificationError::SearchParametersNotFoundError().into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return;
-                }
-                Err(e) => {
-                    let error_message =
-                        message.to_error_message(IdentificationError::GetSearchParametersError(e).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return;
-                }
-            };
+            self.current_search_params =
+                match self.storage.get_search_parameters(message.uuid()).await {
+                    Ok(Some(params)) => params,
+                    Ok(None) => {
+                        let error_message = message.to_error_message(
+                            IdentificationError::SearchParametersNotFoundError().into(),
+                        );
+                        error!("{}", &error_message);
+                        Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                        return;
+                    }
+                    Err(e) => {
+                        let error_message = message.to_error_message(
+                            IdentificationError::GetSearchParametersError(e).into(),
+                        );
+                        error!("{}", &error_message);
+                        Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                        return;
+                    }
+                };
 
             self.last_search_uuid = message.uuid().clone();
             self.metrics_counter_name = Self::get_counter_name(message.uuid());
         }
+
+        let precursor = match message.precursor() {
+            Ok(precursor) => precursor.clone(),
+            Err(e) => {
+                let error_message =
+                    message.to_error_message(IdentificationError::InvalidPrecursor(e).into());
+                error!("{}", &error_message);
+                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                return;
+            }
+        };
 
         let now = std::time::Instant::now();
 
@@ -283,8 +296,8 @@ where
         let psms = match run_xcorr_search(
             &FinalizedXcorrConfiguration::from(self.current_search_params.xcorr.clone()),
             message.spectrum_id(),
-            (message.mz_list(), message.intensity_list()),
-            message.precursor(),
+            message.spectrum(),
+            &precursor,
             search_space,
             self.config.threads,
             Some(self.current_search_params.score_threshold),
@@ -323,7 +336,11 @@ where
         Self::enqueue_message(scoring_message, self.scoring_queue.as_ref()).await;
         Self::ack_message(&message_id, self.identification_queue.as_ref()).await;
         counter!(self.metrics_counter_name.clone()).increment(1);
-        if let Err(e) = self.storage.increase_stage_count(COUNTER_PREFIX, message.uuid()).await {
+        if let Err(e) = self
+            .storage
+            .increase_stage_count(COUNTER_PREFIX, message.uuid())
+            .await
+        {
             error!("Error increasing identification stage count: {:?}", e);
         }
 
@@ -333,7 +350,7 @@ where
             message.uuid(),
             message.ms_run_name(),
             message.spectrum_id(),
-            message.precursor(),
+            &precursor,
             "identification.time",
         );
 
@@ -350,7 +367,7 @@ where
             message.uuid(),
             message.ms_run_name(),
             message.spectrum_id(),
-            message.precursor(),
+            &precursor,
             "identification.len",
         );
 
@@ -367,8 +384,9 @@ where
 /// # Arguments
 /// * `config` - Finalized Xcorr configuration
 /// * `scan_id` - Scan ID
-/// * `experimental_spectrum` - Tuple of m/z and intensity arrays
-/// * `charge` - Charge state
+/// * `spectrum` - The experimental spectrum to score against (must carry exactly one precursor
+///   with exactly one selected ion reporting a charge)
+/// * `precursor` - The spectrum's precursor, used to seed the PSM collection's metadata
 /// * `peptides` - Peptides to search
 /// * `threads` - Number of threads to use
 /// * `score_threshold` - xcorr needs to be equals or above this threshold to be reported.
@@ -376,7 +394,7 @@ where
 pub fn run_xcorr_search(
     config: &FinalizedXcorrConfiguration,
     scan_id: &str,
-    experimental_spectrum: (&ndarray::Array1<f64>, &ndarray::Array1<f64>),
+    spectrum: &Spectrum,
     precursor: &Precursor,
     search_space: InMemorySearchSpace,
     threads: usize,
@@ -391,8 +409,8 @@ pub fn run_xcorr_search(
         peptides,
     );
 
-    let xcorrer = FastXcorr::new(config, experimental_spectrum, precursor.charge() as usize)
-        .map_err(IdentificationError::from)?;
+    let xcorrer = FastXcorr::new(config, spectrum)
+        .map_err(|e| IdentificationError::XcorrError(Box::new(e)))?;
 
     let errors: Mutex<Vec<IdentificationError>> = Mutex::new(Vec::new());
 
@@ -449,7 +467,10 @@ pub fn run_xcorr_search(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            errors.lock().unwrap().push(IdentificationError::from(e));
+                            errors
+                                .lock()
+                                .unwrap()
+                                .push(IdentificationError::XcorrError(Box::new(e)));
                         }
                     }
                 },

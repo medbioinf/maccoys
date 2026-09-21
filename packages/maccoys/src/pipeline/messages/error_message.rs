@@ -1,12 +1,33 @@
 use std::{fmt::Display, io::Cursor};
 
+use mzdata::spectrum::{IonProperties, Precursor, PrecursorSelection};
 use serde::{Deserialize, Serialize};
 
-use crate::{pipeline::errors::pipeline_error::PipelineError, precursor::Precursor};
+use crate::pipeline::errors::pipeline_error::PipelineError;
 
 use super::is_message::IsMessage;
 
 const ID_PREFIX: &str = "maccoys_error_message";
+
+/// Best-effort `mz:charge` formatting of a precursor's selected ion, for diagnostics only.
+///
+/// Unlike other places that carry a `Precursor` (which can assume search-space-generation's
+/// exactly-one-ion-with-charge invariant), an `ErrorMessage`'s precursor may be exactly the
+/// invalid one a `PrecursorValidationError` was raised about - so this must not panic on a
+/// missing/ambiguous ion or a missing charge, and reports "n/a" instead.
+///
+fn format_precursor_ion(precursor: &Precursor) -> String {
+    match precursor.ion() {
+        Some(ion) => format!(
+            "{}:{}",
+            ion.mz(),
+            ion.charge()
+                .map(|charge| charge.to_string())
+                .unwrap_or_else(|| "n/a".to_string())
+        ),
+        None => "n/a".to_string(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorMessage {
@@ -92,7 +113,7 @@ impl IsMessage for ErrorMessage {
             self.spectrum_id.as_deref().unwrap_or(""),
             self.precursor()
                 .as_ref()
-                .map(|p| format!("{}:{}", p.mz(), p.charge()))
+                .map(format_precursor_ion)
                 .unwrap_or_default(),
             murmur3::murmur3_x64_128(&mut cursor, 0).unwrap_or(self.error.len() as u128),
         )
@@ -109,11 +130,7 @@ impl Display for ErrorMessage {
             location.push_str(&format!(" / {}", spectrum_id));
         }
         if let Some(precursor) = &self.precursor {
-            location.push_str(&format!(
-                " / ({} m/z, {} charge)",
-                precursor.mz(),
-                precursor.charge()
-            ));
+            location.push_str(&format!(" / ({})", format_precursor_ion(precursor)));
         }
         write!(f, "[{}] {}", location, self.error)
     }

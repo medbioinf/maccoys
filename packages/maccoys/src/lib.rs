@@ -15,8 +15,6 @@ pub mod peptide_arena;
 pub mod peptide_spectrum_match;
 /// Pipeline for MaCcoyS searches
 pub mod pipeline;
-/// Precursor
-pub mod precursor;
 /// Module for generating MaCcoyS search spaces
 pub mod search_space;
 /// Utility funtions and extensions based on external crates.

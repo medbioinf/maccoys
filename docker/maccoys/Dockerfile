@@ -3,6 +3,7 @@ FROM rust:1.95 AS build-stage
 WORKDIR /usr/src/maccoys
 COPY . .
 
+RUN apt update -y && apt install -y cmake
 RUN cargo build -r --package maccoys
 
 

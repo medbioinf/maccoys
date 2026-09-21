@@ -16,9 +16,8 @@ async-stream = { workspace = true }
 axum = { workspace = true, features = ["multipart", "original-uri", "http2"] }
 clap = { workspace = true, features = ["derive"] }
 csv = { workspace = true }
-dihardts_omicstools = "~3.1.0"
+dihardts_omicstools = { workspace = true }
 fancy-regex = { workspace = true }
-flate2 = { workspace = true }
 futures = { workspace = true }
 glob = { workspace = true }
 http = { workspace = true }
@@ -31,6 +30,8 @@ metrics = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 mini-moka = { workspace = true }
 murmur3 = { workspace = true }
+mzdata = { workspace = true, features = ["numpress", "serde", "zlib-rs", "zstd"] }
+mzscoring = { workspace = true }
 ndarray = { workspace = true, features = ["serde"] }
 parking_lot = { workspace = true }
 parquet = { workspace = true, features = ["zstd"] }
@@ -61,7 +62,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-xcorrrs = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 serial_test = { workspace = true }

@@ -1,31 +1,28 @@
 use std::{
-    fs::{self, File},
-    io::BufReader,
+    fs::{self},
     path::PathBuf,
     sync::{atomic::AtomicBool, Arc},
 };
 
-use dihardts_omicstools::proteomics::io::mzml::{
-    elements::{has_cv_params::HasCvParams, is_list::IsList},
-    indexer::Indexer,
-    reader::Reader as MzMlReader,
-};
 use metrics::counter;
+use mzdata::{
+    io::{MZFileReader, SpectrumSource},
+    meta::SpectrumType,
+    spectrum::{Precursor, SpectrumLike},
+    MZReader,
+};
 use tracing::{debug, error};
 
-use crate::{
-    pipeline::{
-        configuration::StandaloneIndexingConfiguration,
-        errors::{indexing_error::IndexingError, pipeline_error::PipelineError},
-        messages::{
-            error_message::ErrorMessage, indexing_message::IndexingMessage, is_message::IsMessage,
-            search_space_generation_message::SearchSpaceGenerationMessage,
-        },
-        queue::{HttpPipelineQueue, PipelineQueue},
-        storage::{PipelineStorage, RedisPipelineStorage},
-        utils::{get_ms_run_index_path, get_ms_run_mzml_path},
+use crate::pipeline::{
+    configuration::StandaloneIndexingConfiguration,
+    errors::{indexing_error::IndexingError, pipeline_error::PipelineError},
+    messages::{
+        error_message::ErrorMessage, indexing_message::IndexingMessage, is_message::IsMessage,
+        search_space_generation_message::SearchSpaceGenerationMessage,
     },
-    precursor::Precursor,
+    queue::{HttpPipelineQueue, PipelineQueue},
+    storage::{PipelineStorage, RedisPipelineStorage},
+    utils::{get_ms_run_index_path, get_ms_run_mzml_path},
 };
 
 use super::task::Task;
@@ -33,6 +30,10 @@ use super::task::Task;
 /// Prefix for the indexing counter
 ///
 pub const COUNTER_PREFIX: &str = "maccoys_indexings";
+
+/// Zstd compression level used for the ms-run index file.
+/// Near-max ratio without the steep cost of the top levels (22).
+const COMPRESSION_LEVEL: i32 = 19;
 
 /// Returns the metrics counter name for a search UUID. Free function mirroring
 /// [`Task::get_counter_name`] for use where `IndexingTask`'s queue/storage generics
@@ -225,8 +226,8 @@ where
             let relative_ms_run_mzml_path = get_ms_run_mzml_path(message.uuid(), &ms_run_name);
             let absolulte_ms_run_mzml_path = self.work_dir.join(&relative_ms_run_mzml_path);
 
-            let mut mzml_bytes_reader = match File::open(&absolulte_ms_run_mzml_path) {
-                Ok(file) => BufReader::new(file),
+            let mut mz_reader = match MZReader::open_path(&absolulte_ms_run_mzml_path) {
+                Ok(reader) => reader,
                 Err(e) => {
                     let error_message =
                         message.to_error_message(IndexingError::MsRunMzMlIoError(e).into());
@@ -236,77 +237,117 @@ where
                 }
             };
 
-            let index = match Indexer::create_index(&mut mzml_bytes_reader, None) {
-                Ok(index) => index,
-                Err(e) => {
-                    let error_message =
-                        message.to_error_message(IndexingError::IndexCreationError(e).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return;
+            let index = match &mut mz_reader {
+                MZReader::MzML(ref mut mzml) => {
+                    mzml.build_index();
+                    Some(mzml.get_index())
                 }
+                MZReader::MGF(ref mut mgf) => {
+                    mgf.build_index();
+                    Some(mgf.get_index())
+                }
+                _ => None,
             };
-
-            debug!("[{}] spec ctr {}", &message_id, index.get_spectra().len());
 
             let relative_index_file_path = get_ms_run_index_path(message.uuid(), &ms_run_name);
             let absolute_index_file_path = self.work_dir.join(&relative_index_file_path);
 
-            let index_json = match index.to_json() {
-                Ok(json) => json,
-                Err(e) => {
-                    let error_message =
-                        message.to_error_message(IndexingError::IndexToJsonError(e).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return;
-                }
-            };
-
-            match tokio::fs::write(&absolute_index_file_path, index_json).await {
-                Ok(_) => (),
-                Err(e) => {
-                    let error_message =
-                        message.to_error_message(IndexingError::IndexWriteError(e).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return;
-                }
-            };
-
-            let mut mzml_file =
-                match MzMlReader::read_pre_indexed(&mut mzml_bytes_reader, index, None, false) {
-                    Ok(reader) => reader,
+            if let Some(index) = index {
+                let index_postcard = match postcard::to_allocvec(&index) {
+                    Ok(index_postcard) => index_postcard,
                     Err(e) => {
-                        let error_message = message
-                            .to_error_message(IndexingError::OpenMzMlWithIndexError(e).into());
+                        let error_message =
+                            message.to_error_message(IndexingError::IndexToPostcard(e).into());
                         error!("{}", &error_message);
                         Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
                         return;
                     }
                 };
 
-            let spec_ids = mzml_file
-                .get_index()
-                .get_spectra()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
+                let index_postcard_compressed =
+                    match zstd::encode_all(index_postcard.as_slice(), COMPRESSION_LEVEL) {
+                        Ok(compressed) => compressed,
+                        Err(e) => {
+                            let error_message =
+                                message.to_error_message(IndexingError::IndexCompression(e).into());
+                            error!("{}", &error_message);
+                            Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                            return;
+                        }
+                    };
 
-            'spec_id_loop: for spec_id in spec_ids.into_iter() {
-                let spectrum = match mzml_file.get_spectrum(&spec_id) {
-                    Ok(spectrum) => spectrum,
+                match fs::write(&absolute_index_file_path, index_postcard_compressed) {
+                    Ok(_) => (),
                     Err(e) => {
-                        let error_message = message.to_error_message(
-                            IndexingError::SpectrumReadError(spec_id.clone(), e).into(),
-                        );
+                        let error_message =
+                            message.to_error_message(IndexingError::IndexWriteError(e).into());
                         error!("{}", &error_message);
                         Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                        continue 'spec_id_loop;
+                        return;
                     }
-                };
+                }
+            }
 
-                if spectrum.get_ms_level() != Some(2) {
+            'spec_id_loop: for mut spectrum in mz_reader {
+                if spectrum.spectrum_type() != Some(SpectrumType::MSnSpectrum) {
+                    tracing::warn!(
+                        "Spectrum {} is not an MSn spectrum, skipping",
+                        spectrum.id()
+                    );
+                    continue 'spec_id_loop;
+                }
+
+                if spectrum.ms_level() != 2 {
+                    tracing::warn!(
+                        "Spectrum {} is not an MS2 spectrum, skipping",
+                        spectrum.id()
+                    );
+                    continue 'spec_id_loop;
+                }
+
+                if spectrum.precursor_count() == 0 {
+                    tracing::warn!("Spectrum {} has no precursor, skipping", spectrum.id());
+                    continue 'spec_id_loop;
+                }
+
+                let mut precursors: Vec<Precursor> = Vec::with_capacity(spectrum.precursor_count());
+                while spectrum.precursor_count() > 0 {
+                    precursors.push(spectrum.remove_precursor(0));
+                }
+
+                // Flatten the precursors by selected ions. If a selected ion has no charge state, it is expanded to all charge states from 2 to max_charge.
+                precursors
+                    .into_iter()
+                    .filter(|precursor| !precursor.ions.is_empty())
+                    .for_each(|mut precursor| {
+                        let ions = std::mem::take(&mut precursor.ions);
+
+                        ions.into_iter()
+                            .flat_map(|ion| {
+                                if ion.charge.is_some() {
+                                    Box::new(std::iter::once(ion))
+                                        as Box<dyn Iterator<Item = mzdata::spectrum::SelectedIon>>
+                                } else {
+                                    Box::new((2..=search_params.max_charge).map(move |charge| {
+                                        let mut new_ion = ion.clone();
+                                        new_ion.charge = Some(charge as i32);
+                                        new_ion
+                                    }))
+                                        as Box<dyn Iterator<Item = mzdata::spectrum::SelectedIon>>
+                                }
+                            })
+                            .for_each(|ion| {
+                                let mut new_precursor = precursor.clone();
+                                new_precursor.ions = vec![ion];
+                                spectrum.add_precursor(new_precursor);
+                            });
+                    });
+
+                if spectrum.precursor_count() == 0 {
+                    tracing::warn!(
+                        "Spectrum {} has no precursor after untangling, skipping",
+                        spectrum.id()
+                    );
                     continue 'spec_id_loop;
                 }
 
@@ -327,100 +368,11 @@ where
                     }
                 }
 
-                // Collecting precursors (mz, charge)
-                let precursors = match spectrum.precursor_list.as_ref() {
-                    Some(list) => list.iter().collect::<Vec<_>>(),
-                    None => {
-                        let error_message = message
-                            .to_error_message(IndexingError::NoPrecursorListError(spec_id).into());
-                        error!("{}", &error_message);
-                        Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                        return; // as this was the only MS2 spectrum we can continue with the next message
-                    }
-                };
-
-                let ions = precursors
-                    .iter()
-                    .flat_map(|precursor| match precursor.selected_ion_list.as_ref() {
-                        Some(list) => list.iter().collect::<Vec<_>>(),
-                        None => vec![],
-                    })
-                    .collect::<Vec<_>>();
-
-                if ions.is_empty() {
-                    let error_message =
-                        message.to_error_message(IndexingError::NoSelectedIonError(spec_id).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return; // as this was the only MS2 spectrum we can continue with the next message
-                };
-
-                let precursors_result: Result<Vec<Vec<Precursor>>, IndexingError> = ions
-                    .iter()
-                    .map(|ion| {
-                        let mz: f64 = ion
-                            .get_cv_param("MS:1000744")
-                            .first()
-                            .ok_or_else(|| {
-                                IndexingError::MissingSelectedIonMzError(spec_id.clone())
-                            })?
-                            .value
-                            .parse()
-                            .map_err(|err| IndexingError::MzParsingError(spec_id.clone(), err))?;
-                        // Select charge states statess
-                        let mut charge_cv_params = ion.get_cv_param("MS:1000041");
-                        // add possible charge states
-                        charge_cv_params.extend(ion.get_cv_param("MS:1000633"));
-
-                        let charges: Vec<u8> = if !charge_cv_params.is_empty() {
-                            charge_cv_params
-                                .into_iter()
-                                .map(|x| {
-                                    x.value.parse().map_err(|err| {
-                                        IndexingError::ChargeParsingError(spec_id.clone(), err)
-                                    })
-                                })
-                                .collect::<Result<Vec<u8>, IndexingError>>()?
-                        } else {
-                            (2..=search_params.max_charge).collect()
-                        };
-
-                        Ok::<_, IndexingError>(
-                            charges
-                                .into_iter()
-                                .map(|charge| Precursor::new(mz, charge))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .collect();
-
-                // Check if everything was ok
-                let precursors = match precursors_result {
-                    Ok(precursors) => precursors,
-                    Err(e) => {
-                        let error_message = message.to_error_message(e.into());
-                        error!("{}", &error_message);
-                        Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                        return; // as this was the only MS2 spectrum we can continue with the next message
-                    }
-                };
-
-                let precursors = precursors.into_iter().flatten().collect::<Vec<_>>();
-
-                if precursors.is_empty() {
-                    let error_message =
-                        message.to_error_message(IndexingError::NoSelectedIonError(spec_id).into());
-                    error!("{}", &error_message);
-                    Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                    return; // as this was the only MS2 spectrum we can continue with the next message
-                }
-
                 let search_space_generation_message = match message
                     .into_search_space_generation_message(
                         ms_run_name.clone(),
-                        spec_id,
+                        spectrum.id().to_string(),
                         spectrum,
-                        precursors,
                     ) {
                     Ok(msg) => msg,
                     Err(e) => {

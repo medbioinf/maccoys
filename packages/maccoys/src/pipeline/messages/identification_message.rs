@@ -1,12 +1,18 @@
 use std::path::PathBuf;
 
-use ndarray::Array1;
+use mzdata::{
+    spectrum::{IonProperties, Precursor, PrecursorSelection, SpectrumLike},
+    Spectrum,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     peptide_spectrum_match::PeptideSpectrumMatchCollection,
-    pipeline::errors::{identification_error::IdentificationError, pipeline_error::PipelineError},
-    precursor::Precursor,
+    pipeline::errors::{
+        identification_error::IdentificationError,
+        pipeline_error::PipelineError,
+        precursor_error::{require_single_precursor, PrecursorValidationError},
+    },
     search_space::search_space_generator::InMemorySearchSpace,
 };
 
@@ -19,7 +25,7 @@ const ID_PREFIX: &str = "maccoys_itentification_message";
 
 /// Indexing message
 ///
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IdentificationMessage {
     /// Search uuid
     uuid: String,
@@ -27,12 +33,8 @@ pub struct IdentificationMessage {
     ms_run_name: String,
     /// Spectrum ID
     spectrum_id: String,
-    /// m/z
-    mz_list: Array1<f64>,
-    /// Intensity
-    intensity_list: Array1<f64>,
-    /// Precursor (m/z, charge) used for generating the search space
-    precursor: Precursor,
+    /// Spectrum
+    spectrum: Spectrum,
     /// peptide candidates in ProForma format
     search_space: InMemorySearchSpace,
 }
@@ -44,18 +46,14 @@ impl IdentificationMessage {
         uuid: String,
         ms_run_name: String,
         spectrum_id: String,
-        mz_list: Array1<f64>,
-        intensity_list: Array1<f64>,
-        precursor: Precursor,
+        spectrum: Spectrum,
         search_space: InMemorySearchSpace,
     ) -> Self {
         Self {
             uuid,
             ms_run_name,
             spectrum_id,
-            mz_list,
-            intensity_list,
-            precursor,
+            spectrum,
             search_space,
         }
     }
@@ -77,22 +75,26 @@ impl IdentificationMessage {
         &self.spectrum_id
     }
 
-    /// Get the m/z list
-    ///
-    pub fn mz_list(&self) -> &Array1<f64> {
-        &self.mz_list
+    pub fn spectrum(&self) -> &Spectrum {
+        &self.spectrum
     }
 
-    /// Get the intensity list
+    /// Returns the message's single precursor, or an error if the spectrum doesn't carry
+    /// exactly one (it should always by the time an `IdentificationMessage` exists -
+    /// search-space-generation reduces every spectrum down to one precursor - so this is the
+    /// validation boundary for that invariant).
     ///
-    pub fn intensity_list(&self) -> &Array1<f64> {
-        &self.intensity_list
+    pub fn precursor(&self) -> Result<&Precursor, PrecursorValidationError> {
+        require_single_precursor(&self.spectrum)
     }
 
-    /// Get the precursor (m/z, charge) used for generating the search space
+    /// Same as [`Self::precursor`], but trusts the invariant instead of propagating a
+    /// `Result`, for callers that must stay infallible (`IsMessage`'s trait methods).
     ///
-    pub fn precursor(&self) -> &Precursor {
-        &self.precursor
+    fn expect_precursor(&self) -> &Precursor {
+        self.spectrum
+            .precursor()
+            .expect("IdentificationMessage always carries exactly one precursor, set by search-space-generation")
     }
 
     /// Get the peptide candidates in ProForma format
@@ -137,11 +139,14 @@ impl IdentificationMessage {
         &self,
         psms: PeptideSpectrumMatchCollection,
     ) -> Result<ScoringMessage, IdentificationError> {
+        let precursor = self
+            .precursor()
+            .map_err(IdentificationError::InvalidPrecursor)?;
         Ok(ScoringMessage::new(
             self.uuid.clone(),
             self.ms_run_name.clone(),
             self.spectrum_id.clone(),
-            self.precursor.clone(),
+            precursor.clone(),
             psms,
         ))
     }
@@ -153,20 +158,25 @@ impl IsMessage for IdentificationMessage {
             self.uuid.clone(),
             Some(self.ms_run_name.clone()),
             Some(self.spectrum_id.clone()),
-            Some(self.precursor.clone()),
+            Some(self.expect_precursor().clone()),
             error,
         )
     }
 
     fn get_id(&self) -> String {
+        let ion = self.expect_precursor().ion().expect(
+            "exactly one selected ion with a charge, guaranteed since search-space-generation",
+        );
         format!(
             "{}_{}_{}_{}_{}_{}",
             ID_PREFIX,
             self.uuid,
             self.ms_run_name,
             self.spectrum_id,
-            self.precursor.mz(),
-            self.precursor.charge(),
+            ion.mz(),
+            ion.charge().expect(
+                "exactly one selected ion with a charge, guaranteed since search-space-generation"
+            ),
         )
     }
 }

@@ -1,7 +1,8 @@
 use std::{borrow::Cow, io::Write, sync::Arc};
 
-use dihardts_omicstools::mass_spectrometry::unit_conversions::mass_to_charge_to_dalton;
 use local_outlier_probabilities::PointSource;
+use macpepdb::mass::mass_to_charge_to_dalton;
+use mzdata::spectrum::{IonProperties, Precursor, PrecursorSelection};
 use parquet::{
     basic::{Compression, ZstdLevel},
     column::reader::ColumnReaderImpl,
@@ -19,7 +20,6 @@ use thiserror::Error;
 
 use crate::{
     peptide_arena::PeptideArena, pipeline::tasks::scoring_task::FEATURES as LOOP_FEATURES,
-    precursor::Precursor,
 };
 
 /// Key under which the [`PsmCollectionMetadata`] is stored in the parquet file's
@@ -229,7 +229,13 @@ impl PeptideSpectrumMatchCollection {
     /// * `peptides` - Peptides to preallocate space for
     ///
     pub fn with_capacity(scan_id: String, precursor: Precursor, peptides: PeptideArena) -> Self {
-        let experimental_mass = mass_to_charge_to_dalton(precursor.mz(), precursor.charge());
+        let ion = precursor.ion().expect(
+            "exactly one selected ion with a charge, guaranteed since search-space-generation",
+        );
+        let charge = ion.charge().expect(
+            "exactly one selected ion with a charge, guaranteed since search-space-generation",
+        ) as u8;
+        let experimental_mass = mass_to_charge_to_dalton(ion.mz(), charge);
         Self {
             scan_id,
             precursor,
@@ -445,7 +451,7 @@ impl PeptideSpectrumMatchCollection {
     pub fn size(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.scan_id.capacity()
-            + self.precursor.size()
+            + std::mem::size_of::<Precursor>()
             + self.peptides.size()
             + self.xcorr_col.capacity() * std::mem::size_of::<f64>()
             + self.ions_total_col.capacity() * std::mem::size_of::<u64>()
@@ -753,9 +759,24 @@ impl PointSource<f64> for PeptideSpectrumMatchCollection {
 mod tests {
     use std::{env::temp_dir, fs::File};
 
-    use xcorrrs::scoring_result::ScoringResult;
+    use mzdata::spectrum::SelectedIon;
+    use mzscoring::xcorr::scoring_result::ScoringResult;
 
     use super::*;
+
+    /// Builds a `Precursor` with a single selected ion, mirroring what
+    /// search-space-generation hands downstream (mzdata's `Precursor` has no `::new(mz,
+    /// charge)` convenience of its own).
+    fn test_precursor(mz: f64, charge: i32) -> Precursor {
+        Precursor {
+            ions: vec![SelectedIon {
+                mz,
+                charge: Some(charge),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
 
     fn scoring_result(
         score: f64,
@@ -780,8 +801,14 @@ mod tests {
         idx: usize,
         scoring_result: ScoringResult,
     ) {
-        let (_, xcorr_col, ions_total_col, ions_matched_col, theoretical_mass_col, second_theoretical_mass_col) =
-            psms.peptides_and_columns_mut();
+        let (
+            _,
+            xcorr_col,
+            ions_total_col,
+            ions_matched_col,
+            theoretical_mass_col,
+            second_theoretical_mass_col,
+        ) = psms.peptides_and_columns_mut();
         xcorr_col[idx] = scoring_result.score;
         ions_total_col[idx] = scoring_result.ions_total as u64;
         ions_matched_col[idx] = scoring_result.ions_matched as u64;
@@ -804,7 +831,7 @@ mod tests {
 
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_1".to_string(),
-            Precursor::new(500.25, 2),
+            test_precursor(500.25, 2),
             peptide_arena,
         );
         // Mirrors `run_xcorr_search`: only indices that passed the score threshold get
@@ -838,7 +865,7 @@ mod tests {
 
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_2".to_string(),
-            Precursor::new(500.25, 2),
+            test_precursor(500.25, 2),
             peptide_arena,
         );
         // Nothing written -> every row stays a NaN placeholder.
@@ -857,7 +884,7 @@ mod tests {
 
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_1".to_string(),
-            Precursor::new(500.25, 2),
+            test_precursor(500.25, 2),
             peptide_arena,
         );
         for (idx, &xcorr) in xcorr_values.iter().enumerate() {
@@ -904,7 +931,7 @@ mod tests {
         peptide_arena.push("PEPTIDE1");
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_1".to_string(),
-            Precursor::new(500.25, 2),
+            test_precursor(500.25, 2),
             peptide_arena,
         );
         set_scoring_result_at_index(&mut psms, 0, scoring_result(1.0, 10, 5, 999.5, 999.9));
@@ -983,7 +1010,7 @@ mod tests {
 
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_1".to_string(),
-            Precursor::new(500.25, 2),
+            test_precursor(500.25, 2),
             peptide_arena,
         );
         // Ambiguous mass -> `second_theoretical_mass_col` entry is `Some(_)`
@@ -1012,7 +1039,7 @@ mod tests {
         peptide_arena.push("PEPTIDEK");
         let mut psms = PeptideSpectrumMatchCollection::with_capacity(
             "scan_2".to_string(),
-            Precursor::new(600.5, 3),
+            test_precursor(600.5, 3),
             peptide_arena,
         );
         set_scoring_result_at_index(&mut psms, 0, scoring_result(2.5, 8, 4, 800.0, 800.0));

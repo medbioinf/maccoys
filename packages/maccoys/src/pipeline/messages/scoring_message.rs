@@ -1,11 +1,11 @@
 use std::{fmt::Debug, path::PathBuf};
 
+use mzdata::spectrum::{IonProperties, Precursor, PrecursorSelection};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     peptide_spectrum_match::PeptideSpectrumMatchCollection,
     pipeline::errors::{pipeline_error::PipelineError, scoring_error::IntoPublicationMessageError},
-    precursor::Precursor,
 };
 
 use super::{
@@ -150,14 +150,19 @@ impl IsMessage for ScoringMessage {
     }
 
     fn get_id(&self) -> String {
+        let ion = self.precursor.ion().expect(
+            "exactly one selected ion with a charge, guaranteed since search-space-generation",
+        );
         format!(
             "{}_{}_{}_{}_{}_{}",
             ID_PREFIX,
             self.uuid,
             self.ms_run_name,
             self.spectrum_id,
-            self.precursor.mz(),
-            self.precursor.charge(),
+            ion.mz(),
+            ion.charge().expect(
+                "exactly one selected ion with a charge, guaranteed since search-space-generation"
+            ),
         )
     }
 }

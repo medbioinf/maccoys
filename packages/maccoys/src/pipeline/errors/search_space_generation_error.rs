@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use super::storage_error::StorageError;
+use super::{precursor_error::PrecursorValidationError, storage_error::StorageError};
 
 #[derive(Error, Debug)]
 pub enum SearchSpaceGenerationError {
@@ -34,6 +34,8 @@ pub enum SearchSpaceGenerationError {
     PTMCollection(Box<macpepdb::post_translational_modification::Error>),
     #[error("Target lookup error in search space generation: {0}")]
     TargetLookup(crate::search_space::target_lookup::Error),
+    #[error("Invalid precursor:\n\t{0}")]
+    InvalidPrecursor(PrecursorValidationError),
 }
 
 into_thiserror_boxed!(
