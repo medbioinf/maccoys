@@ -30,9 +30,11 @@ metrics = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 mini-moka = { workspace = true }
 murmur3 = { workspace = true }
+mzcore = { workspace = true }
 mzdata = { workspace = true, features = ["numpress", "serde", "zlib-rs", "zstd"] }
 mzscoring = { workspace = true }
 ndarray = { workspace = true, features = ["serde"] }
+ordered-float = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true, features = ["zstd"] }
 pastey = { workspace = true }

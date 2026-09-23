@@ -34,9 +34,11 @@ metrics-exporter-prometheus = "0.16.2"
 mimalloc = "0.1.50"
 mini-moka = "0.10.3"
 murmur3 = "0.5.2"
+mzcore = "0.2.0"
 mzdata = "0.67.0"
 mzscoring = { git = "https://github.com/medbioinf/xcorrrs.git" }
 ndarray = "0.16.1"
+ordered-float = "5.5.0"
 parking_lot = "0.12.5"
 parquet = { version = "59.2", default-features = false }
 pastey = "~0.2.1"

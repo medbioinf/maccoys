@@ -5,10 +5,23 @@ use std::{
 };
 
 use metrics::counter;
-use mzdata::{spectrum::Precursor, Spectrum};
-use mzscoring::xcorr::{
-    configuration::FinalizedConfiguration as FinalizedXcorrConfiguration, fast_xcorr::FastXcorr,
+use mzcore::{
+    quantities::Tolerance,
+    system::{mass_over_charge::thomson, MassOverCharge},
 };
+use mzdata::{spectrum::Precursor, Spectrum};
+use mzscoring::{
+    msamanda::{
+        deconvolution::{
+            deisotope_spectrum, Spectrum as MsAmandaSpectrum, Tolerance as DeisotopeTolerance,
+        },
+        score::{FinalizedConfiguration as FinalizedMsAmandaConfiguration, MSAmanda},
+    },
+    xcorr::{
+        configuration::FinalizedConfiguration as FinalizedXcorrConfiguration, fast_xcorr::FastXcorr,
+    },
+};
+use ordered_float::OrderedFloat;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use tokio::fs::create_dir_all;
 use tracing::{error, info};
@@ -295,6 +308,7 @@ where
 
         let psms = match run_xcorr_search(
             &FinalizedXcorrConfiguration::from(self.current_search_params.xcorr.clone()),
+            &FinalizedMsAmandaConfiguration::from(self.current_search_params.msamanda.clone()),
             message.spectrum_id(),
             message.spectrum(),
             &precursor,
@@ -379,20 +393,47 @@ where
     }
 }
 
-/// Runs Xcorr search with the given parameters.
+/// Bridges `mzcore`'s `Tolerance<MassOverCharge>` (the type of a finalized MS Amanda
+/// configuration's `fragment_tolerance`) to the crate-local `Tolerance` trait
+/// `mzscoring::msamanda::deconvolution::deisotope_spectrum` expects. Mirrors the
+/// (test-only, unexported) adapter `mzscoring` itself uses for the same purpose.
+///
+struct FragmentToleranceAdapter<'a>(&'a Tolerance<MassOverCharge>);
+
+impl DeisotopeTolerance for FragmentToleranceAdapter<'_> {
+    fn calculate_lower_bound(&self, mass: OrderedFloat<f64>) -> OrderedFloat<f64> {
+        let (lower, _) = self
+            .0
+            .bounds(MassOverCharge::new::<thomson>(mass.into_inner()));
+        OrderedFloat(lower.value)
+    }
+
+    fn calculate_upper_bound(&self, mass: OrderedFloat<f64>) -> OrderedFloat<f64> {
+        let (_, upper) = self
+            .0
+            .bounds(MassOverCharge::new::<thomson>(mass.into_inner()));
+        OrderedFloat(upper.value)
+    }
+}
+
+/// Runs Xcorr and MS Amanda search with the given parameters.
 ///
 /// # Arguments
-/// * `config` - Finalized Xcorr configuration
+/// * `xcorr_config` - Finalized Xcorr configuration
+/// * `msamanda_config` - Finalized MS Amanda configuration
 /// * `scan_id` - Scan ID
 /// * `spectrum` - The experimental spectrum to score against (must carry exactly one precursor
 ///   with exactly one selected ion reporting a charge)
 /// * `precursor` - The spectrum's precursor, used to seed the PSM collection's metadata
 /// * `peptides` - Peptides to search
 /// * `threads` - Number of threads to use
-/// * `score_threshold` - xcorr needs to be equals or above this threshold to be reported.
+/// * `score_threshold` - xcorr needs to be equals or above this threshold to be reported. MS
+///   Amanda is only scored for candidates that already passed this xcorr threshold.
 ///
+#[allow(clippy::too_many_arguments)]
 pub fn run_xcorr_search(
-    config: &FinalizedXcorrConfiguration,
+    xcorr_config: &FinalizedXcorrConfiguration,
+    msamanda_config: &FinalizedMsAmandaConfiguration,
     scan_id: &str,
     spectrum: &Spectrum,
     precursor: &Precursor,
@@ -409,8 +450,17 @@ pub fn run_xcorr_search(
         peptides,
     );
 
-    let xcorrer = FastXcorr::new(config, spectrum)
+    let xcorrer = FastXcorr::new(xcorr_config, spectrum)
         .map_err(|e| IdentificationError::XcorrError(Box::new(e)))?;
+
+    let mut msamanda_spectrum = MsAmandaSpectrum::from_mzdata_spectrum(spectrum)
+        .map_err(|e| IdentificationError::MsAmanda(Box::new(e)))?;
+    deisotope_spectrum(
+        &mut msamanda_spectrum,
+        &FragmentToleranceAdapter(&msamanda_config.fragment_tolerance),
+    );
+    let msamandaer = MSAmanda::new(msamanda_config, msamanda_spectrum)
+        .map_err(|e| IdentificationError::MsAmanda(Box::new(e)))?;
 
     let errors: Mutex<Vec<IdentificationError>> = Mutex::new(Vec::new());
 
@@ -426,6 +476,7 @@ pub fn run_xcorr_search(
         ions_matched_col,
         theoretical_mass_col,
         second_theoretical_mass_col,
+        msamanda_col,
     ) = psm_collection.peptides_and_columns_mut();
 
     // Materialized once
@@ -440,6 +491,7 @@ pub fn run_xcorr_search(
             ions_matched_col,
             theoretical_mass_col,
             second_theoretical_mass_col,
+            msamanda_col,
         )
             .into_par_iter()
             .for_each(
@@ -450,6 +502,7 @@ pub fn run_xcorr_search(
                     ions_matched,
                     theoretical_mass,
                     second_theoretical_mass,
+                    msamanda,
                 )| {
                     match xcorrer.xcorr_peptide(peptide, None) {
                         Ok(scoring_result) if scoring_result.score >= score_threshold => {
@@ -464,6 +517,16 @@ pub fn run_xcorr_search(
                             } else {
                                 scoring_result.max_theoretical_mass
                             };
+
+                            match msamandaer.score_peptide(peptide, None) {
+                                Ok(msamanda_result) => *msamanda = msamanda_result.score,
+                                Err(e) => {
+                                    errors
+                                        .lock()
+                                        .unwrap()
+                                        .push(IdentificationError::MsAmanda(Box::new(e)));
+                                }
+                            }
                         }
                         Ok(_) => {}
                         Err(e) => {

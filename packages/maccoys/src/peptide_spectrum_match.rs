@@ -41,6 +41,7 @@ const PSM_PARQUET_SCHEMA: &str = "
         REQUIRED DOUBLE theoretical_mass;
         OPTIONAL DOUBLE second_theoretical_mass;
         OPTIONAL DOUBLE loop_score;
+        REQUIRED DOUBLE msamanda;
     }
 ";
 
@@ -181,6 +182,7 @@ pub struct PeptideSpectrumMatchCollection {
     theoretical_mass_col: Vec<f64>,
     second_theoretical_mass_col: Vec<f64>,
     loop_score_col: Option<Vec<f64>>,
+    msamanda_col: Vec<f64>,
     /// Flat, row-major cache of the 3 LoOP features per row (row `idx` at
     /// `[idx*3..idx*3+3]`), built once by [`Self::prepare_loop_features`] so
     /// [`PointSource::point`] can borrow instead of allocating a `Vec` per call. Derived
@@ -212,6 +214,7 @@ impl PartialEq for PeptideSpectrumMatchCollection {
                 &self.second_theoretical_mass_col,
                 &other.second_theoretical_mass_col,
             )
+            && f64_cols_eq(&self.msamanda_col, &other.msamanda_col)
             && match (&self.loop_score_col, &other.loop_score_col) {
                 (Some(a), Some(b)) => f64_cols_eq(a, b),
                 (None, None) => true,
@@ -246,6 +249,7 @@ impl PeptideSpectrumMatchCollection {
             theoretical_mass_col: vec![f64::NAN; peptides.len()],
             second_theoretical_mass_col: vec![f64::NAN; peptides.len()],
             loop_score_col: None,
+            msamanda_col: vec![f64::NAN; peptides.len()],
             loop_feature_buffer: None,
             peptides,
         }
@@ -266,6 +270,7 @@ impl PeptideSpectrumMatchCollection {
         &mut [u64],
         &mut [f64],
         &mut [f64],
+        &mut [f64],
     ) {
         (
             self.peptides.iter(),
@@ -274,6 +279,7 @@ impl PeptideSpectrumMatchCollection {
             &mut self.ions_matched_col,
             &mut self.theoretical_mass_col,
             &mut self.second_theoretical_mass_col,
+            &mut self.msamanda_col,
         )
     }
 
@@ -354,6 +360,7 @@ impl PeptideSpectrumMatchCollection {
         retain_by_mask(&mut self.ions_matched_col, keep);
         retain_by_mask(&mut self.theoretical_mass_col, keep);
         retain_by_mask(&mut self.second_theoretical_mass_col, keep);
+        retain_by_mask(&mut self.msamanda_col, keep);
     }
 
     /// Builds the flat, row-major LoOP-feature cache consumed by [`PointSource::point`],
@@ -440,6 +447,10 @@ impl PeptideSpectrumMatchCollection {
         }
     }
 
+    pub fn msamanda_col(&self) -> &[f64] {
+        &self.msamanda_col
+    }
+
     pub fn loop_score_col(&self) -> Option<&[f64]> {
         self.loop_score_col.as_deref()
     }
@@ -458,6 +469,7 @@ impl PeptideSpectrumMatchCollection {
             + self.ions_matched_col.capacity() * std::mem::size_of::<u64>()
             + self.theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
             + self.second_theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
+            + self.msamanda_col.capacity() * std::mem::size_of::<f64>()
             + self
                 .loop_score_col
                 .as_ref()
@@ -579,6 +591,14 @@ impl PeptideSpectrumMatchCollection {
                     .write_batch(&[], Some(&def_levels), None)?;
             }
         }
+        column_writer.close()?;
+
+        let mut column_writer = row_group_writer
+            .next_column()?
+            .expect("psm_collection schema should have a `msamanda` column");
+        column_writer
+            .typed::<DoubleType>()
+            .write_batch(&self.msamanda_col, None, None)?;
         column_writer.close()?;
 
         row_group_writer.close()?;
@@ -705,6 +725,14 @@ impl PeptideSpectrumMatchCollection {
             )
         };
 
+        let mut msamanda_col = Vec::with_capacity(num_rows);
+        Self::typed_column_reader::<DoubleType>(row_group_reader, 7, "msamanda")?.read_records(
+            num_rows,
+            None,
+            None,
+            &mut msamanda_col,
+        )?;
+
         Ok(Self {
             scan_id: metadata.scan_id,
             precursor: metadata.precursor,
@@ -716,6 +744,7 @@ impl PeptideSpectrumMatchCollection {
             theoretical_mass_col,
             second_theoretical_mass_col,
             loop_score_col,
+            msamanda_col,
             loop_feature_buffer: None,
         })
     }
@@ -800,6 +829,7 @@ mod tests {
         psms: &mut PeptideSpectrumMatchCollection,
         idx: usize,
         scoring_result: ScoringResult,
+        msamanda_score: f64,
     ) {
         let (
             _,
@@ -808,11 +838,13 @@ mod tests {
             ions_matched_col,
             theoretical_mass_col,
             second_theoretical_mass_col,
+            msamanda_col,
         ) = psms.peptides_and_columns_mut();
         xcorr_col[idx] = scoring_result.score;
         ions_total_col[idx] = scoring_result.ions_total as u64;
         ions_matched_col[idx] = scoring_result.ions_matched as u64;
         theoretical_mass_col[idx] = scoring_result.min_theoretical_mass;
+        msamanda_col[idx] = msamanda_score;
         second_theoretical_mass_col[idx] =
             if scoring_result.min_theoretical_mass == scoring_result.max_theoretical_mass {
                 f64::NAN
@@ -837,8 +869,13 @@ mod tests {
         // Mirrors `run_xcorr_search`: only indices that passed the score threshold get
         // written; below-threshold and erroring candidates (indices 1 and 3) are left
         // untouched at their `with_capacity` NaN/0 sentinel.
-        set_scoring_result_at_index(&mut psms, 0, scoring_result(1.23, 10, 7, 999.5, 999.9));
-        set_scoring_result_at_index(&mut psms, 2, scoring_result(2.5, 8, 4, 800.0, 800.0));
+        set_scoring_result_at_index(
+            &mut psms,
+            0,
+            scoring_result(1.23, 10, 7, 999.5, 999.9),
+            12.3,
+        );
+        set_scoring_result_at_index(&mut psms, 2, scoring_result(2.5, 8, 4, 800.0, 800.0), 25.0);
 
         psms.retain_scored();
 
@@ -851,6 +888,7 @@ mod tests {
         assert_eq!(psms.ions_total_col(), &[10, 8]);
         assert_eq!(psms.ions_matched_col(), &[7, 4]);
         assert_eq!(psms.theoretical_mass_col(), &[999.5, 800.0]);
+        assert_eq!(psms.msamanda_col(), &[12.3, 25.0]);
         // Row 0 was ambiguous-mass, row 1 (originally index 2) was unambiguous —
         // confirms `second_theoretical_mass_col` stayed aligned after filtering.
         assert_eq!(psms.second_theoretical_mass(0), Some(999.9));
@@ -888,7 +926,12 @@ mod tests {
             peptide_arena,
         );
         for (idx, &xcorr) in xcorr_values.iter().enumerate() {
-            set_scoring_result_at_index(&mut psms, idx, scoring_result(xcorr, 10, 5, 999.5, 999.5));
+            set_scoring_result_at_index(
+                &mut psms,
+                idx,
+                scoring_result(xcorr, 10, 5, 999.5, 999.5),
+                xcorr * 10.0,
+            );
         }
         psms
     }
@@ -934,8 +977,8 @@ mod tests {
             test_precursor(500.25, 2),
             peptide_arena,
         );
-        set_scoring_result_at_index(&mut psms, 0, scoring_result(1.0, 10, 5, 999.5, 999.9));
-        set_scoring_result_at_index(&mut psms, 1, scoring_result(2.0, 10, 5, 999.5, 999.9));
+        set_scoring_result_at_index(&mut psms, 0, scoring_result(1.0, 10, 5, 999.5, 999.9), 10.0);
+        set_scoring_result_at_index(&mut psms, 1, scoring_result(2.0, 10, 5, 999.5, 999.9), 20.0);
         psms.prepare_loop_features();
         assert!(psms.loop_feature_buffer.is_some());
 
@@ -1014,9 +1057,19 @@ mod tests {
             peptide_arena,
         );
         // Ambiguous mass -> `second_theoretical_mass_col` entry is `Some(_)`
-        set_scoring_result_at_index(&mut psms, 0, scoring_result(1.23, 10, 7, 999.5, 999.9));
+        set_scoring_result_at_index(
+            &mut psms,
+            0,
+            scoring_result(1.23, 10, 7, 999.5, 999.9),
+            12.3,
+        );
         // Unambiguous mass -> `second_theoretical_mass_col` entry is `None`
-        set_scoring_result_at_index(&mut psms, 1, scoring_result(0.98, 12, 9, 1000.1, 1000.1));
+        set_scoring_result_at_index(
+            &mut psms,
+            1,
+            scoring_result(0.98, 12, 9, 1000.1, 1000.1),
+            9.8,
+        );
         psms.set_loop_score_col(vec![0.1, 0.2]);
 
         let path = temp_dir()
@@ -1042,7 +1095,7 @@ mod tests {
             test_precursor(600.5, 3),
             peptide_arena,
         );
-        set_scoring_result_at_index(&mut psms, 0, scoring_result(2.5, 8, 4, 800.0, 800.0));
+        set_scoring_result_at_index(&mut psms, 0, scoring_result(2.5, 8, 4, 800.0, 800.0), 25.0);
 
         let path = temp_dir().join(
             "maccoys.tests.peptide_spectrum_match.psm_collection_roundtrip_without_loop_score.parquet",
