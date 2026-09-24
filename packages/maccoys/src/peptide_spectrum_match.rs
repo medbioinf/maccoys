@@ -183,8 +183,8 @@ pub struct PeptideSpectrumMatchCollection {
     second_theoretical_mass_col: Vec<f64>,
     loop_score_col: Option<Vec<f64>>,
     msamanda_col: Vec<f64>,
-    /// Flat, row-major cache of the 3 LoOP features per row (row `idx` at
-    /// `[idx*3..idx*3+3]`), built once by [`Self::prepare_loop_features`] so
+    /// Flat, row-major cache of the `LOOP_FEATURES.len()` LoOP features per row (row `idx`
+    /// at `[idx*dim..idx*dim+dim]`), built once by [`Self::prepare_loop_features`] so
     /// [`PointSource::point`] can borrow instead of allocating a `Vec` per call. Derived
     /// from the other columns, so it's excluded from `PartialEq` and never (de)serialized.
     #[serde(skip)]
@@ -369,12 +369,14 @@ impl PeptideSpectrumMatchCollection {
     /// before this collection is passed to `local_outlier_probabilities`.
     ///
     pub fn prepare_loop_features(&mut self) {
-        let mut buffer = Vec::with_capacity(self.len() * 3);
+        let mut buffer = Vec::with_capacity(self.len() * LOOP_FEATURES.len());
         for idx in 0..self.len() {
             buffer.push(self.xcorr_col[idx]);
             buffer.push(self.ions_matched_col[idx] as f64 / self.ions_total_col[idx] as f64);
             buffer.push((self.theoretical_mass_col[idx] - self.experimental_mass).abs());
+            buffer.push(self.msamanda_col[idx]);
         }
+        debug_assert_eq!(buffer.len(), self.len() * LOOP_FEATURES.len());
         self.loop_feature_buffer = Some(buffer);
     }
 
@@ -780,7 +782,8 @@ impl PointSource<f64> for PeptideSpectrumMatchCollection {
             .as_deref()
             .expect("prepare_loop_features must be called before scoring");
 
-        Ok(Cow::Borrowed(&buffer[idx * 3..idx * 3 + 3]))
+        let dim = LOOP_FEATURES.len();
+        Ok(Cow::Borrowed(&buffer[idx * dim..idx * dim + dim]))
     }
 }
 
@@ -952,6 +955,8 @@ mod tests {
                 point[2],
                 (psms.theoretical_mass_col()[idx] - psms.experimental_mass()).abs()
             );
+            assert_eq!(point[3], psms.msamanda_col()[idx]);
+            assert_eq!(point.len(), LOOP_FEATURES.len());
         }
     }
 

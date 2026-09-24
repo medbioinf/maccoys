@@ -90,7 +90,6 @@ where
             stop_flag,
         }
     }
-
 }
 
 /// Standalone entrypoint used by the `maccoys pipeline error` CLI command; always talks to
@@ -212,7 +211,8 @@ where
         match create_dir_all(absolute_file_path.parent().unwrap()).await {
             Ok(_) => {}
             Err(e) => {
-                let error_message = message.to_error_message(PipelineError::DirectoryCreationError(e));
+                let error_message =
+                    message.to_error_message(PipelineError::DirectoryCreationError(e));
                 error!("{}", &error_message);
                 return;
             }

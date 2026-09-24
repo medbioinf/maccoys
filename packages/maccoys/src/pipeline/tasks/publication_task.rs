@@ -91,7 +91,6 @@ where
             stop_flag,
         }
     }
-
 }
 
 /// Standalone entrypoint used by the `maccoys pipeline publication` CLI command; always talks

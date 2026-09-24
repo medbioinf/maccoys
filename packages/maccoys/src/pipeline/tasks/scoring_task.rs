@@ -44,6 +44,10 @@ pub fn loki_tracing_label_value() -> &'static str {
     COUNTER_PREFIX
 }
 
+/// Name for xcorr column
+///
+pub const XCORR_COL_NAME: &str = "xcorr";
+
 /// Name for the new ions matched ratio column
 ///
 pub const IONS_MATCHED_RATIO_COL_NAME: &str = "ions_matched_ratio";
@@ -52,22 +56,32 @@ pub const IONS_MATCHED_RATIO_COL_NAME: &str = "ions_matched_ratio";
 ///
 pub const MASS_ERROR_COL_NAME: &str = "mass_error";
 
+/// Name of the MS Amanda score column
+///
+pub const MSAMANDA_COL_NAME: &str = "msamanda";
+
 /// Features to use for the scoring
 ///
-pub const FEATURES: [&str; 3] = ["xcorr", IONS_MATCHED_RATIO_COL_NAME, MASS_ERROR_COL_NAME];
+pub const FEATURES: [&str; 4] = [
+    XCORR_COL_NAME,
+    IONS_MATCHED_RATIO_COL_NAME,
+    MASS_ERROR_COL_NAME,
+    MSAMANDA_COL_NAME,
+];
 
 /// Name for the LoOP score
 ///
 pub const LOOP_COL_NAME: &str = "loop_score";
 
 /// Fixed, per-PSM part of [`estimate_loop_memory_bytes`]'s estimate: our own
-/// `prepare_loop_features` cache (3 `f64`s/row), the `local_outlier_probabilities` crate's
+/// `prepare_loop_features` cache (`FEATURES.len()` `f64`s/row), the `local_outlier_probabilities` crate's
 /// per-point `pdist`/`plof`/output vectors (~3 `f64`s/row), and the KD-tree's per-leaf
 /// index/bounds storage (~32 bytes/row, empirically). Small next to the neighbor-index term
 /// below once `neighbors` is more than a handful, but included so the estimate stays honest
 /// at small `neighbors`/`num_psms` too.
 ///
-const LOOP_FIXED_BYTES_PER_PSM: usize = 3 * std::mem::size_of::<f64>() * 2 + 32;
+const LOOP_FIXED_BYTES_PER_PSM: usize =
+    FEATURES.len() * std::mem::size_of::<f64>() + 3 * std::mem::size_of::<f64>() + 32;
 
 /// Rough upper bound on the additional heap memory needed to LoOP-score `num_psms` PSMs with
 /// `neighbors` neighbors each. Dominated by the `local_outlier_probabilities` crate's internal
@@ -167,7 +181,6 @@ where
             memory_safety_margin,
         }
     }
-
 }
 
 /// Standalone entrypoint used by the `maccoys pipeline scoring` CLI command; always talks to
