@@ -629,9 +629,7 @@ impl PipelineStorage for LocalPipelineStorage {
         Ok(self
             .counters
             .read()
-            .map_err(|_| {
-                LocalStorageError::PoisenedStorageLock("getting stage count".to_string())
-            })?
+            .map_err(|_| LocalStorageError::PoisenedStorageLock("getting stage count".to_string()))?
             .get(&Self::get_stage_count_key(stage, uuid))
             .unwrap_or(&MAX_ATOMIC_U64)
             .load(Ordering::Relaxed))
@@ -918,7 +916,10 @@ impl PipelineStorage for RedisPipelineStorage {
     async fn init_stage_count(&self, stage: &str, uuid: &str) -> Result<(), StorageError> {
         Ok(self
             .client
-            .set(Self::get_stage_count_key(stage, uuid), Self::safe_u64_to_i64(0))
+            .set(
+                Self::get_stage_count_key(stage, uuid),
+                Self::safe_u64_to_i64(0),
+            )
             .await
             .map_err(|err| RedisStorageError::RedisError("initializing stage count", err))?)
     }

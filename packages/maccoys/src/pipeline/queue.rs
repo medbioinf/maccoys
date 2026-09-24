@@ -667,10 +667,15 @@ where
             Err(err) => {
                 let context = request_error_context("pushing message", &err);
                 return Err((
-                    HttpQueueError::RequestError(self.queue_name.clone(), url.clone(), context, err)
-                        .into(),
+                    HttpQueueError::RequestError(
+                        self.queue_name.clone(),
+                        url.clone(),
+                        context,
+                        err,
+                    )
+                    .into(),
                     Box::new(message),
-                ))
+                ));
             }
         };
 
@@ -915,8 +920,8 @@ mod tests {
     /// `ENAMETOOLONG`.
     #[tokio::test]
     async fn test_local_pipeline_queue_handles_oversized_message_id() {
-        let directory =
-            temp_dir().join("maccoys.tests.queue.test_local_pipeline_queue_handles_oversized_message_id");
+        let directory = temp_dir()
+            .join("maccoys.tests.queue.test_local_pipeline_queue_handles_oversized_message_id");
         let _ = std::fs::remove_dir_all(&directory);
 
         let queue = LocalPipelineQueue::<IndexingMessage>::new_at(

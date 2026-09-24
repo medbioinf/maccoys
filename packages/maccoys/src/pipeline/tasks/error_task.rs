@@ -198,7 +198,11 @@ where
                 "err",
             )
         } else if message.ms_run_name().is_some() {
-            create_file_path_on_ms_run_level(message.uuid(), message.ms_run_name().as_ref().unwrap(), "err")
+            create_file_path_on_ms_run_level(
+                message.uuid(),
+                message.ms_run_name().as_ref().unwrap(),
+                "err",
+            )
         } else {
             create_file_path_on_search_level(message.uuid(), "err")
         };

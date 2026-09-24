@@ -222,10 +222,7 @@ impl RemotePipelineProgressMonitor {
                     SEARCH_SPACE_GENERATION_METRIC_KEY,
                     "Search space generated",
                 ));
-                tui.add_metric(MetricConfig::gauge(
-                    IDENTIFICATION_METRIC_KEY,
-                    "Identified",
-                ));
+                tui.add_metric(MetricConfig::gauge(IDENTIFICATION_METRIC_KEY, "Identified"));
                 tui.add_metric(MetricConfig::gauge(SCORING_METRIC_KEY, "Scored"));
                 tui.add_metric(MetricConfig::gauge(ERROR_METRIC_KEY, "Errors"));
                 let finished_row = tui.add_metric(MetricConfig::progress(

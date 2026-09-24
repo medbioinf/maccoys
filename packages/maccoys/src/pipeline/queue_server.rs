@@ -755,10 +755,7 @@ mod tests {
 
         let stats = queue_collection.stats();
         assert_eq!(stats.len(), 6);
-        let indexing_stats = stats
-            .iter()
-            .find(|s| s.name == "indexing_message")
-            .unwrap();
+        let indexing_stats = stats.iter().find(|s| s.name == "indexing_message").unwrap();
         assert_eq!(indexing_stats.len, 0);
         assert_eq!(indexing_stats.in_progress, 0);
         assert!(!indexing_stats.is_full);
@@ -785,10 +782,7 @@ mod tests {
             .unwrap();
 
         let stats = queue_collection.stats();
-        let indexing_stats = stats
-            .iter()
-            .find(|s| s.name == "indexing_message")
-            .unwrap();
+        let indexing_stats = stats.iter().find(|s| s.name == "indexing_message").unwrap();
         assert_eq!(indexing_stats.len, 2);
         assert_eq!(indexing_stats.in_progress, 1);
 

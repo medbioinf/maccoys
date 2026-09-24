@@ -54,7 +54,8 @@ where
     /// * `T` - The original message type
     ///
     pub fn try_into_message(&self) -> Result<T, MessageError> {
-        let bytes = zstd::decode_all(self.bytes.as_slice()).map_err(MessageError::CompressionError)?;
+        let bytes =
+            zstd::decode_all(self.bytes.as_slice()).map_err(MessageError::CompressionError)?;
 
         from_bytes::<T>(&bytes).map_err(MessageError::DeSerializationError)
     }

@@ -204,7 +204,8 @@ where
         match create_dir_all(absolute_file_path.parent().unwrap()).await {
             Ok(_) => {}
             Err(e) => {
-                let error_message = message.to_error_message(PipelineError::DirectoryCreationError(e));
+                let error_message =
+                    message.to_error_message(PipelineError::DirectoryCreationError(e));
                 error!("{}", &error_message);
                 Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
                 return;
@@ -223,7 +224,11 @@ where
         }
 
         if message.update_spectrum_count() {
-            match self.storage.increase_finished_spectrum_count(message.uuid()).await {
+            match self
+                .storage
+                .increase_finished_spectrum_count(message.uuid())
+                .await
+            {
                 Ok(_) => {}
                 Err(e) => {
                     let error_message = message.to_error_message(e.into());
