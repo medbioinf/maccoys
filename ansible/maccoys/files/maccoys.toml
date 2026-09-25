@@ -31,13 +31,6 @@ queue_capacity = 100
 queue_url = "http://<QUEUE_SERVER>:8123"
 threads = 16
 
-[scoring]
-num_tasks = 1
-queue_name = "scoring"
-queue_capacity = 100
-queue_url = "http://<QUEUE_SERVER>:8123"
-threads = 16
-
 [publication]
 num_tasks = 4
 queue_name = "publication"

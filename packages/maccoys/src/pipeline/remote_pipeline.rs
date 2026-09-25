@@ -250,7 +250,6 @@ impl RemotePipelineProgressMonitor {
         gauge!(SEARCH_SPACE_GENERATION_METRIC_KEY)
             .set(progress.search_space_generated_count() as f64);
         gauge!(IDENTIFICATION_METRIC_KEY).set(progress.identified_count() as f64);
-        gauge!(SCORING_METRIC_KEY).set(progress.scored_count() as f64);
         gauge!(ERROR_METRIC_KEY).set(progress.error_count() as f64);
         gauge!(FINISHED_METRIC_KEY).set(progress.finished_spectrum_count() as f64);
     }
@@ -305,11 +304,10 @@ impl RemotePipelineProgressMonitor {
                 Some(tui) => Self::update_tui(tui, &mut tui_rows, &progress),
                 None => {
                     info!(
-                        "indexed {} | search-space {} | identified {} | scored {} | errors {} | finished {}/{}",
+                        "indexed {} | search-space {} | identified {} | errors {} | finished {}/{}",
                         progress.total_spectrum_count(),
                         progress.search_space_generated_count(),
                         progress.identified_count(),
-                        progress.scored_count(),
                         progress.error_count(),
                         progress.finished_spectrum_count(),
                         progress.total_spectrum_count(),

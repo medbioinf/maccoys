@@ -27,7 +27,6 @@ use crate::pipeline::{
         identification_task::{self, IdentificationTask},
         indexing_task::{self, IndexingTask},
         publication_task::{self, PublicationTask},
-        scoring_task::{self, ScoringTask},
         search_space_generation_task::{self, SearchSpaceGenerationTask},
         task::Task,
     },
@@ -41,7 +40,6 @@ use super::{
     messages::{
         error_message::ErrorMessage, identification_message::IdentificationMessage,
         indexing_message::IndexingMessage, publication_message::PublicationMessage,
-        scoring_message::ScoringMessage,
         search_space_generation_message::SearchSpaceGenerationMessage,
     },
     queue::PipelineQueue,
@@ -174,7 +172,6 @@ where
     indexing_queue: Arc<<Q as QueueFactory>::Queue<IndexingMessage>>,
     _search_space_generation_queue: Arc<<Q as QueueFactory>::Queue<SearchSpaceGenerationMessage>>,
     _identification_queue: Arc<<Q as QueueFactory>::Queue<IdentificationMessage>>,
-    _scoring_queue: Arc<<Q as QueueFactory>::Queue<ScoringMessage>>,
     _publication_queue: Arc<<Q as QueueFactory>::Queue<PublicationMessage>>,
     _error_queue: Arc<<Q as QueueFactory>::Queue<ErrorMessage>>,
     storage: Arc<S>,
@@ -182,14 +179,12 @@ where
     index_stop_flag: Arc<AtomicBool>,
     search_space_generation_stop_flag: Arc<AtomicBool>,
     identification_stop_flag: Arc<AtomicBool>,
-    scoring_stop_flag: Arc<AtomicBool>,
     publication_stop_flag: Arc<AtomicBool>,
     error_stop_flag: Arc<AtomicBool>,
 
     indexing_tasks: Vec<tokio::task::JoinHandle<()>>,
     search_space_generation_tasks: Vec<tokio::task::JoinHandle<()>>,
     identification_tasks: Vec<tokio::task::JoinHandle<()>>,
-    scoring_tasks: Vec<tokio::task::JoinHandle<()>>,
     publication_tasks: Vec<tokio::task::JoinHandle<()>>,
     error_tasks: Vec<tokio::task::JoinHandle<()>>,
 
@@ -234,10 +229,6 @@ where
             )
             .await?,
         );
-        let scoring_queue = Arc::new(
-            <Q as QueueFactory>::new_queue::<ScoringMessage>(&config.scoring, &config.queueing)
-                .await?,
-        );
         let publication_queue = Arc::new(
             <Q as QueueFactory>::new_queue::<PublicationMessage>(
                 &config.publication,
@@ -255,7 +246,6 @@ where
         let index_stop_flag = Arc::new(AtomicBool::new(false));
         let search_space_generation_stop_flag = Arc::new(AtomicBool::new(false));
         let identification_stop_flag = Arc::new(AtomicBool::new(false));
-        let scoring_stop_flag = Arc::new(AtomicBool::new(false));
         let publication_stop_flag = Arc::new(AtomicBool::new(false));
         let error_stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -295,41 +285,22 @@ where
 
         let identification_tasks: Vec<tokio::task::JoinHandle<()>> =
             (0..config.identification.num_tasks)
-                .map(|comet_proc_idx| {
-                    let comet_tmp_dir = tmp_dir.join(format!("comet_{}", comet_proc_idx));
+                .map(|_| {
                     tokio::spawn(
                         IdentificationTask::new(
-                            comet_tmp_dir,
-                            Arc::new(config.identification.clone()),
                             storage.clone(),
                             identification_queue.clone(),
-                            scoring_queue.clone(),
                             publication_queue.clone(),
                             error_queue.clone(),
                             identification_stop_flag.clone(),
+                            config.identification.effective_memory_safety_margin(),
+                            config.identification.threads,
+                            config.identification.neighbors,
                         )
                         .run(),
                     )
                 })
                 .collect();
-
-        let scoring_tasks: Vec<tokio::task::JoinHandle<()>> = (0..config.scoring.num_tasks)
-            .map(|_| {
-                tokio::spawn(
-                    ScoringTask::new(
-                        storage.clone(),
-                        scoring_queue.clone(),
-                        publication_queue.clone(),
-                        error_queue.clone(),
-                        scoring_stop_flag.clone(),
-                        config.scoring.threads,
-                        config.scoring.neighbors,
-                        config.scoring.effective_memory_safety_margin(),
-                    )
-                    .run(),
-                )
-            })
-            .collect();
 
         let publication_tasks: Vec<tokio::task::JoinHandle<()>> = (0..config.publication.num_tasks)
             .map(|_| {
@@ -364,7 +335,6 @@ where
             indexing_queue.clone(),
             search_space_generation_queue.clone(),
             identification_queue.clone(),
-            scoring_queue.clone(),
             publication_queue.clone(),
             error_queue.clone(),
             config.queueing.reschedule_check_interval,
@@ -378,7 +348,6 @@ where
             indexing_queue,
             _search_space_generation_queue: search_space_generation_queue,
             _identification_queue: identification_queue,
-            _scoring_queue: scoring_queue,
             _publication_queue: publication_queue,
             _error_queue: error_queue,
             // Storage
@@ -387,14 +356,12 @@ where
             index_stop_flag,
             search_space_generation_stop_flag,
             identification_stop_flag,
-            scoring_stop_flag,
             publication_stop_flag,
             error_stop_flag,
             // Tasks
             indexing_tasks,
             search_space_generation_tasks,
             identification_tasks,
-            scoring_tasks,
             publication_tasks,
             error_tasks,
             reschedule_task,
@@ -412,7 +379,6 @@ where
             <Q as QueueFactory>::Queue<SearchSpaceGenerationMessage>,
         >,
         identification_queue: Arc<<Q as QueueFactory>::Queue<IdentificationMessage>>,
-        scoring_queue: Arc<<Q as QueueFactory>::Queue<ScoringMessage>>,
         publication_queue: Arc<<Q as QueueFactory>::Queue<PublicationMessage>>,
         error_queue: Arc<<Q as QueueFactory>::Queue<ErrorMessage>>,
         check_interval: Duration,
@@ -422,7 +388,6 @@ where
             Q::reschedule(indexing_queue.as_ref());
             Q::reschedule(search_space_generation_queue.as_ref());
             Q::reschedule(identification_queue.as_ref());
-            Q::reschedule(scoring_queue.as_ref());
             Q::reschedule(publication_queue.as_ref());
             Q::reschedule(error_queue.as_ref());
         }
@@ -466,10 +431,6 @@ where
                 "Identification rate",
             ));
             tui.add_metric(MetricConfig::rate(
-                scoring_task::get_counter_name(&uuid),
-                "Scoring rate",
-            ));
-            tui.add_metric(MetricConfig::rate(
                 publication_task::get_counter_name(&uuid),
                 "Publication rate",
             ));
@@ -489,10 +450,6 @@ where
             tui.add_metric(MetricConfig::counter(
                 identification_task::get_counter_name(&uuid),
                 "Identified spectra",
-            ));
-            tui.add_metric(MetricConfig::counter(
-                scoring_task::get_counter_name(&uuid),
-                "Scored PSM distributions",
             ));
             tui.add_metric(MetricConfig::counter(
                 publication_task::get_counter_name(&uuid),
@@ -567,7 +524,6 @@ where
             tui.remove_metric(indexing_task::get_counter_name(&uuid).as_str());
             tui.remove_metric(search_space_generation_task::get_counter_name(&uuid).as_str());
             tui.remove_metric(identification_task::get_counter_name(&uuid).as_str());
-            tui.remove_metric(scoring_task::get_counter_name(&uuid).as_str());
             tui.remove_metric(publication_task::get_counter_name(&uuid).as_str());
             tui.remove_metric(error_task::get_counter_name(&uuid).as_str());
         }
@@ -586,7 +542,6 @@ where
         self.search_space_generation_stop_flag
             .store(true, Ordering::Relaxed);
         self.identification_stop_flag.store(true, Ordering::Relaxed);
-        self.scoring_stop_flag.store(true, Ordering::Relaxed);
         self.publication_stop_flag.store(true, Ordering::Relaxed);
         self.error_stop_flag.store(true, Ordering::Relaxed);
 
@@ -600,10 +555,6 @@ where
 
         for identification_task in &self.identification_tasks {
             identification_task.abort();
-        }
-
-        for scoring_task in &self.scoring_tasks {
-            scoring_task.abort();
         }
 
         for publication_task in &self.publication_tasks {

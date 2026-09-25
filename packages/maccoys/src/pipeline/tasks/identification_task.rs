@@ -4,6 +4,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
+use local_outlier_probabilities::local_outlier_probabilities;
 use metrics::counter;
 use mzcore::{
     quantities::Tolerance,
@@ -23,25 +24,21 @@ use mzscoring::{
 };
 use ordered_float::OrderedFloat;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use tokio::fs::create_dir_all;
+use sysinfo::System;
 use tracing::{error, info};
 
 use crate::{
     peptide_spectrum_match::PeptideSpectrumMatchCollection,
     pipeline::{
-        configuration::{
-            IdentificationTaskConfiguration, SearchParameters,
-            StandaloneIdentificationConfiguration,
-        },
+        configuration::{SearchParameters, StandaloneIdentificationConfiguration},
         errors::{identification_error::IdentificationError, pipeline_error::PipelineError},
         messages::{
             error_message::ErrorMessage, identification_message::IdentificationMessage,
             is_message::IsMessage, publication_message::PublicationMessage,
-            scoring_message::ScoringMessage,
         },
         queue::{HttpPipelineQueue, PipelineQueue},
         storage::{PipelineStorage, RedisPipelineStorage},
-        utils::create_metrics_file_path_on_precursor_level,
+        utils::{create_file_path_on_precursor_level, create_metrics_file_path_on_precursor_level},
     },
     search_space::search_space_generator::InMemorySearchSpace,
 };
@@ -51,6 +48,37 @@ use super::task::Task;
 /// Prefix for the identification counter
 ///
 pub const COUNTER_PREFIX: &str = "maccoys_identifications";
+
+/// Name for xcorr column
+///
+pub const XCORR_COL_NAME: &str = "xcorr";
+
+/// Name for the new ions matched ratio column
+///
+pub const IONS_MATCHED_RATIO_COL_NAME: &str = "ions_matched_ratio";
+
+/// Name for the new mass diff column
+///
+pub const MASS_ERROR_COL_NAME: &str = "mass_error";
+
+/// Name of the MS Amanda score column
+///
+pub const MSAMANDA_COL_NAME: &str = "msamanda";
+
+/// Features to use for the scoring
+///
+/// In the past, this array was to select the feature columns from a dataframe.
+/// Know it just exists to keep track of the number of features.
+///
+pub const FEATURES: [&str; 4] = [
+    XCORR_COL_NAME,
+    IONS_MATCHED_RATIO_COL_NAME,
+    MASS_ERROR_COL_NAME,
+    MSAMANDA_COL_NAME,
+];
+
+const LOOP_FIXED_BYTES_PER_PSM: usize =
+    FEATURES.len() * std::mem::size_of::<f64>() + 3 * std::mem::size_of::<f64>() + 32;
 
 /// Returns the metrics counter name for a search UUID. Free function mirroring
 /// [`Task::get_counter_name`] for use where `IdentificationTask`'s generics aren't
@@ -77,19 +105,15 @@ pub fn loki_tracing_label_value() -> &'static str {
 /// * `P` - Type of the publication queue
 /// * `E` - Type of the error queue
 ///
-pub struct IdentificationTask<S, I, C, P, E>
+pub struct IdentificationTask<S, I, P, E>
 where
     S: PipelineStorage + Send + Sync + 'static,
     I: PipelineQueue<IdentificationMessage> + Send + Sync + 'static,
-    C: PipelineQueue<ScoringMessage> + Send + Sync + 'static,
     P: PipelineQueue<PublicationMessage> + Send + Sync + 'static,
     E: PipelineQueue<ErrorMessage> + Send + Sync + 'static,
 {
-    local_work_dir: PathBuf,
-    config: Arc<IdentificationTaskConfiguration>,
     storage: Arc<S>,
     identification_queue: Arc<I>,
-    scoring_queue: Arc<C>,
     publication_queue: Arc<P>,
     error_queue: Arc<E>,
     stop_flag: Arc<AtomicBool>,
@@ -97,14 +121,19 @@ where
     /// them for every message of the same search.
     last_search_uuid: String,
     current_search_params: SearchParameters,
+    neighbors: usize,
     metrics_counter_name: String,
+    thread_pool: rayon::ThreadPool,
+    /// Fraction of currently-available system memory this task may use for a single LoOP
+    /// call, already divided by the number of concurrently running scoring tasks (see
+    /// [`crate::pipeline::configuration::ScoringTaskConfiguration::effective_memory_safety_margin`]).
+    memory_safety_margin: f64,
 }
 
-impl<S, I, C, P, E> IdentificationTask<S, I, C, P, E>
+impl<S, I, P, E> IdentificationTask<S, I, P, E>
 where
     S: PipelineStorage + Send + Sync + 'static,
     I: PipelineQueue<IdentificationMessage> + Send + Sync + 'static,
-    C: PipelineQueue<ScoringMessage> + Send + Sync + 'static,
     P: PipelineQueue<PublicationMessage> + Send + Sync + 'static,
     E: PipelineQueue<ErrorMessage> + Send + Sync + 'static,
 {
@@ -115,31 +144,35 @@ where
     /// * `config` - Configuration for the Comet search task
     /// * `storage` - Storage to access params and PTMs
     /// * `identification_queue` - Incomming queue for the identification task
-    /// * `scoring_queue` - Scoring queue
     /// * `publication_queue` - Publication queue for persisting intermediate results if needed
     /// * `error_queue` - Queue for the error task
     /// * `stop_flag` - Flag to indicate to stop once the Comet search queue is empty
     ///
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        local_work_dir: PathBuf,
-        config: Arc<IdentificationTaskConfiguration>,
         storage: Arc<S>,
         identification_queue: Arc<I>,
-        scoring_queue: Arc<C>,
         publication_queue: Arc<P>,
         error_queue: Arc<E>,
         stop_flag: Arc<AtomicBool>,
+        memory_safety_margin: f64,
+        neighbors: usize,
+        threads: usize,
     ) -> Self {
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+
         Self {
-            local_work_dir,
-            config,
             storage,
             identification_queue,
-            scoring_queue,
             publication_queue,
             error_queue,
+            neighbors,
+            memory_safety_margin,
             stop_flag,
+            thread_pool,
             last_search_uuid: String::new(),
             current_search_params: SearchParameters::new(),
             metrics_counter_name: COUNTER_PREFIX.to_string(),
@@ -155,7 +188,6 @@ impl
     IdentificationTask<
         RedisPipelineStorage,
         HttpPipelineQueue<IdentificationMessage>,
-        HttpPipelineQueue<ScoringMessage>,
         HttpPipelineQueue<PublicationMessage>,
         HttpPipelineQueue<ErrorMessage>,
     >
@@ -166,10 +198,7 @@ impl
     /// * `work_dir` - Working directory
     /// * `config_file_path` - Path to the configuration file
     ///
-    pub async fn run_standalone(
-        local_work_dir: PathBuf,
-        config_file_path: PathBuf,
-    ) -> Result<(), PipelineError> {
+    pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineError> {
         let config = &fs::read_to_string(&config_file_path).map_err(|err| {
             PipelineError::FileReadError(config_file_path.to_string_lossy().to_string(), err)
         })?;
@@ -186,9 +215,6 @@ impl
             HttpPipelineQueue::<IdentificationMessage>::new(&config.identification).await?,
         );
 
-        let scoring_queue =
-            Arc::new(HttpPipelineQueue::<ScoringMessage>::new(&config.scoring).await?);
-
         let publication_queue =
             Arc::new(HttpPipelineQueue::<PublicationMessage>::new(&config.publication).await?);
 
@@ -196,23 +222,20 @@ impl
 
         let storage = Arc::new(RedisPipelineStorage::new(&config.storage).await?);
 
-        let identification_config = Arc::new(config.identification.clone());
-
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let handles: Vec<tokio::task::JoinHandle<()>> = (0..config.identification.num_tasks)
-            .map(|comet_proc_idx| {
-                let comet_tmp_dir = local_work_dir.join(format!("comet_{}", comet_proc_idx));
+            .map(|_| {
                 tokio::spawn(
                     IdentificationTask::new(
-                        comet_tmp_dir,
-                        identification_config.clone(),
                         storage.clone(),
                         identification_queue.clone(),
-                        scoring_queue.clone(),
                         publication_queue.clone(),
                         error_queue.clone(),
                         stop_flag.clone(),
+                        config.identification.effective_memory_safety_margin(),
+                        config.identification.neighbors,
+                        config.identification.threads,
                     )
                     .run(),
                 )
@@ -227,11 +250,10 @@ impl
     }
 }
 
-impl<S, I, C, P, E> Task for IdentificationTask<S, I, C, P, E>
+impl<S, I, P, E> Task for IdentificationTask<S, I, P, E>
 where
     S: PipelineStorage + Send + Sync + 'static,
     I: PipelineQueue<IdentificationMessage> + Send + Sync + 'static,
-    C: PipelineQueue<ScoringMessage> + Send + Sync + 'static,
     P: PipelineQueue<PublicationMessage> + Send + Sync + 'static,
     E: PipelineQueue<ErrorMessage> + Send + Sync + 'static,
 {
@@ -251,11 +273,6 @@ where
     }
 
     async fn process_message(&mut self, message_id: String, mut message: IdentificationMessage) {
-        if let Err(e) = create_dir_all(&self.local_work_dir).await {
-            error!("Error creating local work directory: {:?}", e);
-            return;
-        }
-
         info!(
             "[identification] Got message {}/{}/{} with {} candidate peptide(s)",
             message.uuid(),
@@ -301,20 +318,37 @@ where
             }
         };
 
+        let relative_psms_path = match message.precursor() {
+            Ok(precursor) => create_file_path_on_precursor_level(
+                message.uuid(),
+                message.ms_run_name(),
+                message.spectrum_id(),
+                precursor,
+                "parquet",
+            ),
+            Err(e) => {
+                let error_message =
+                    message.to_error_message(IdentificationError::InvalidPrecursor(e).into());
+                error!("{}", &error_message);
+                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                return;
+            }
+        };
+
         let now = std::time::Instant::now();
 
         let search_space = message.take_search_space();
         let peptides_len = search_space.len();
 
-        let psms = match run_xcorr_search(
+        let mut psms = match run_identification(
             &FinalizedXcorrConfiguration::from(self.current_search_params.xcorr.clone()),
             &FinalizedMsAmandaConfiguration::from(self.current_search_params.msamanda.clone()),
             message.spectrum_id(),
             message.spectrum(),
             &precursor,
             search_space,
-            self.config.threads,
             Some(self.current_search_params.score_threshold),
+            &self.thread_pool,
         ) {
             Ok(psms) => psms,
             Err(e) => {
@@ -325,18 +359,20 @@ where
             }
         };
 
-        let elapsed = now.elapsed();
-        let psms_len = psms.len();
+        if let Err(err) = run_loop_score(
+            &mut psms,
+            self.neighbors,
+            self.memory_safety_margin,
+            &self.thread_pool,
+            Some((&message_id, &message)),
+        ) {
+            let error_message = message.to_error_message(err.into());
+            error!("{}", &error_message);
+            Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+            return;
+        }
 
-        let scoring_message = match message.into_scoring_message(psms) {
-            Ok(msg) => msg,
-            Err(e) => {
-                let error_message = message.to_error_message(e.into());
-                error!("{}", &error_message);
-                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
-                return;
-            }
-        };
+        let elapsed = now.elapsed();
 
         info!(
             "[identification] Took {:.4}s to process message {}/{}/{} with {} candidate peptide(s)",
@@ -347,49 +383,60 @@ where
             peptides_len
         );
 
-        Self::enqueue_message(scoring_message, self.scoring_queue.as_ref()).await;
+        // create metric messages
+        let ident_time_metric_message = message.into_publication_message(
+            create_metrics_file_path_on_precursor_level(
+                message.uuid(),
+                message.ms_run_name(),
+                message.spectrum_id(),
+                &precursor,
+                "identification.time",
+            ),
+            elapsed.as_millis().to_string().into_bytes(),
+        );
+        let ident_len_metric_message = message.into_publication_message(
+            create_metrics_file_path_on_precursor_level(
+                message.uuid(),
+                message.ms_run_name(),
+                message.spectrum_id(),
+                &precursor,
+                "identification.len",
+            ),
+            psms.len().to_string().into_bytes(),
+        );
+
+        let message_uuid = message.uuid().clone();
+
+        // Publish and ack
+        let publication_message = match message
+            .into_final_publication_message(relative_psms_path, psms)
+            .await
+        {
+            Ok(publication_message) => publication_message,
+            Err((message, err)) => {
+                let error_message = message.to_error_message(err.into());
+                error!("{}", &error_message);
+                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                return;
+            }
+        };
+
+        Self::enqueue_message(publication_message, self.publication_queue.as_ref()).await;
         Self::ack_message(&message_id, self.identification_queue.as_ref()).await;
+
+        // Increase counter
         counter!(self.metrics_counter_name.clone()).increment(1);
         if let Err(e) = self
             .storage
-            .increase_stage_count(COUNTER_PREFIX, message.uuid())
+            .increase_stage_count(COUNTER_PREFIX, &message_uuid)
             .await
         {
             error!("Error increasing identification stage count: {:?}", e);
         }
 
         // sending metrics
-
-        let metrics_path = create_metrics_file_path_on_precursor_level(
-            message.uuid(),
-            message.ms_run_name(),
-            message.spectrum_id(),
-            &precursor,
-            "identification.time",
-        );
-
-        Self::enqueue_message(
-            message.into_publication_message(
-                metrics_path,
-                elapsed.as_millis().to_string().into_bytes(),
-            ),
-            self.publication_queue.as_ref(),
-        )
-        .await;
-
-        let metrics_path = create_metrics_file_path_on_precursor_level(
-            message.uuid(),
-            message.ms_run_name(),
-            message.spectrum_id(),
-            &precursor,
-            "identification.len",
-        );
-
-        Self::enqueue_message(
-            message.into_publication_message(metrics_path, psms_len.to_string().into_bytes()),
-            self.publication_queue.as_ref(),
-        )
-        .await;
+        Self::enqueue_message(ident_time_metric_message, self.publication_queue.as_ref()).await;
+        Self::enqueue_message(ident_len_metric_message, self.publication_queue.as_ref()).await;
     }
 }
 
@@ -431,15 +478,15 @@ impl DeisotopeTolerance for FragmentToleranceAdapter<'_> {
 ///   Amanda is only scored for candidates that already passed this xcorr threshold.
 ///
 #[allow(clippy::too_many_arguments)]
-pub fn run_xcorr_search(
+pub fn run_identification(
     xcorr_config: &FinalizedXcorrConfiguration,
     msamanda_config: &FinalizedMsAmandaConfiguration,
     scan_id: &str,
     spectrum: &Spectrum,
     precursor: &Precursor,
     search_space: InMemorySearchSpace,
-    threads: usize,
     score_threshold: Option<f64>,
+    thread_pool: &rayon::ThreadPool,
 ) -> Result<PeptideSpectrumMatchCollection, IdentificationError> {
     let score_threshold = score_threshold.unwrap_or(f64::NEG_INFINITY);
     let peptides = search_space.into_single_peptide_arena();
@@ -463,11 +510,6 @@ pub fn run_xcorr_search(
         .map_err(|e| IdentificationError::MsAmanda(Box::new(e)))?;
 
     let errors: Mutex<Vec<IdentificationError>> = Mutex::new(Vec::new());
-
-    let thread_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(IdentificationError::CreateIdentificationThreadPoolError)?;
 
     let (
         peptides_iter,
@@ -554,4 +596,86 @@ pub fn run_xcorr_search(
         }
         Err(errors.into_iter().next().unwrap())
     }
+}
+
+pub fn run_loop_score(
+    psms: &mut PeptideSpectrumMatchCollection,
+    neighbors: usize,
+    memory_safety_margin: f64,
+    thread_pool: &rayon::ThreadPool,
+    identification_message: Option<(&str, &IdentificationMessage)>,
+) -> Result<(), IdentificationError> {
+    let mut system = System::new();
+    system.refresh_memory();
+    let available_bytes = system.available_memory() as usize;
+    let budget_bytes = (available_bytes as f64 * memory_safety_margin) as usize;
+    let estimated_bytes = estimate_loop_memory_bytes(psms.len(), neighbors);
+
+    if estimated_bytes > budget_bytes {
+        let original_len = psms.len();
+        // Never truncate below what LoOP itself needs (`neighbors` neighbors + the point
+        // itself), even if the memory budget is so tight the math above would ask for less.
+        let max_len = max_psms_for_memory_budget(budget_bytes, neighbors).max(neighbors + 1);
+        psms.truncate_to_top_by_xcorr(max_len);
+        if let Some((message_id, message)) = identification_message {
+            tracing::warn!(
+                "[{}] {} / {} / {} / {:?} had {} PSMs, estimated at {} bytes to LoOP-score with \
+                {} neighbors, exceeding the memory budget of {} bytes ({:.0}% of {} bytes \
+                available); truncated to {} highest-xcorr PSMs",
+                message_id,
+                message.uuid(),
+                message.ms_run_name(),
+                message.spectrum_id(),
+                message.precursor(),
+                original_len,
+                estimated_bytes,
+                neighbors,
+                budget_bytes,
+                memory_safety_margin * 100.0,
+                available_bytes,
+                psms.len()
+            );
+        } else {
+            tracing::warn!(
+                "{} PSMs, estimated at {} bytes to LoOP-score with \
+                {} neighbors, exceeding the memory budget of {} bytes ({:.0}% of {} bytes \
+                available); truncated to {} highest-xcorr PSMs",
+                original_len,
+                estimated_bytes,
+                neighbors,
+                budget_bytes,
+                memory_safety_margin * 100.0,
+                available_bytes,
+                psms.len()
+            );
+        }
+    }
+
+    psms.prepare_loop_features();
+
+    let loop_score =
+        thread_pool.install(|| local_outlier_probabilities(psms, neighbors, 3, None))?;
+
+    psms.set_loop_score_col(loop_score);
+
+    Ok(())
+}
+
+/// Rough upper bound on the additional heap memory needed to LoOP-score `num_psms` PSMs with
+/// `neighbors` neighbors each. Dominated by the `local_outlier_probabilities` crate's internal
+/// neighbor-index buffers: it keeps one `num_psms * neighbors`-length `Vec<usize>` of neighbor
+/// indices, and while filling it a same-sized transient buffer briefly coexists, so that pair
+/// peaks at roughly `2 * num_psms * neighbors * size_of::<usize>()` bytes. Everything else
+/// scales with `num_psms` alone; see [`LOOP_FIXED_BYTES_PER_PSM`].
+///
+fn estimate_loop_memory_bytes(num_psms: usize, neighbors: usize) -> usize {
+    2 * num_psms * neighbors * std::mem::size_of::<usize>() + num_psms * LOOP_FIXED_BYTES_PER_PSM
+}
+
+/// Inverse of [`estimate_loop_memory_bytes`]: the largest `num_psms` that fits within
+/// `budget_bytes` for the given `neighbors`.
+///
+fn max_psms_for_memory_budget(budget_bytes: usize, neighbors: usize) -> usize {
+    let bytes_per_psm = 2 * neighbors * std::mem::size_of::<usize>() + LOOP_FIXED_BYTES_PER_PSM;
+    budget_bytes / bytes_per_psm
 }

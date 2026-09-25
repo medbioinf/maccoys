@@ -33,11 +33,10 @@ use super::{
     messages::{
         error_message::ErrorMessage, identification_message::IdentificationMessage,
         indexing_message::IndexingMessage, publication_message::PublicationMessage,
-        scoring_message::ScoringMessage,
         search_space_generation_message::SearchSpaceGenerationMessage,
     },
     queue::PipelineQueue,
-    tasks::{error_task, identification_task, scoring_task, search_space_generation_task},
+    tasks::{error_task, identification_task, search_space_generation_task},
     utils::create_file_path_on_ms_run_level,
 };
 
@@ -124,7 +123,6 @@ struct EntrypointServiceState {
     index_queue: HttpPipelineQueue<IndexingMessage>,
     search_space_generation_queue: HttpPipelineQueue<SearchSpaceGenerationMessage>,
     identification_queue: HttpPipelineQueue<IdentificationMessage>,
-    scoring_queue: HttpPipelineQueue<ScoringMessage>,
     publication_queue: HttpPipelineQueue<PublicationMessage>,
     error_queue: HttpPipelineQueue<ErrorMessage>,
     storage: RwLock<RedisPipelineStorage>,
@@ -138,7 +136,6 @@ pub struct QueueResponse {
     index_queue: usize,
     search_space_generation_queue: usize,
     identification_queue: usize,
-    scoring_queue: usize,
     publication_queue: usize,
     error_queue: usize,
 }
@@ -148,7 +145,6 @@ impl QueueResponse {
         index_queue: &impl PipelineQueue<IndexingMessage>,
         search_space_generation_queue: &impl PipelineQueue<SearchSpaceGenerationMessage>,
         identification_queue: &impl PipelineQueue<IdentificationMessage>,
-        scoring_queue: &impl PipelineQueue<ScoringMessage>,
         publication_queue: &impl PipelineQueue<PublicationMessage>,
         error_queue: &impl PipelineQueue<ErrorMessage>,
     ) -> Result<Self, QueueError> {
@@ -156,7 +152,6 @@ impl QueueResponse {
             index_queue: index_queue.len().await?,
             search_space_generation_queue: search_space_generation_queue.len().await?,
             identification_queue: identification_queue.len().await?,
-            scoring_queue: scoring_queue.len().await?,
             publication_queue: publication_queue.len().await?,
             error_queue: error_queue.len().await?,
         })
@@ -172,10 +167,6 @@ impl QueueResponse {
 
     pub fn identification_queue(&self) -> usize {
         self.identification_queue
-    }
-
-    pub fn scoring_queue(&self) -> usize {
-        self.scoring_queue
     }
 
     pub fn publication_queue(&self) -> usize {
@@ -194,7 +185,6 @@ pub struct ProgressRepsonse {
     is_search_fully_enqueued: bool,
     search_space_generated_count: u64,
     identified_count: u64,
-    scored_count: u64,
     error_count: u64,
 }
 
@@ -206,7 +196,6 @@ impl ProgressRepsonse {
         is_search_fully_enqueued: bool,
         search_space_generated_count: u64,
         identified_count: u64,
-        scored_count: u64,
         error_count: u64,
     ) -> Self {
         Self {
@@ -215,7 +204,6 @@ impl ProgressRepsonse {
             is_search_fully_enqueued,
             search_space_generated_count,
             identified_count,
-            scored_count,
             error_count,
         }
     }
@@ -238,10 +226,6 @@ impl ProgressRepsonse {
 
     pub fn identified_count(&self) -> u64 {
         self.identified_count
-    }
-
-    pub fn scored_count(&self) -> u64 {
-        self.scored_count
     }
 
     pub fn error_count(&self) -> u64 {
@@ -271,7 +255,6 @@ impl RemotePipelineWebApi {
         let search_space_generation_queue =
             HttpPipelineQueue::new(&config.search_space_generation).await?;
         let identification_queue = HttpPipelineQueue::new(&config.identification).await?;
-        let scoring_queue = HttpPipelineQueue::new(&config.scoring).await?;
         let publication_queue = HttpPipelineQueue::new(&config.publication).await?;
         let error_queue = HttpPipelineQueue::new(&config.error).await?;
         let storage = RwLock::new(RedisPipelineStorage::new(&config.storage).await?);
@@ -280,7 +263,6 @@ impl RemotePipelineWebApi {
             index_queue,
             search_space_generation_queue,
             identification_queue,
-            scoring_queue,
             publication_queue,
             error_queue,
             storage,
@@ -486,7 +468,6 @@ impl RemotePipelineWebApi {
             &state.index_queue,
             &state.search_space_generation_queue,
             &state.identification_queue,
-            &state.scoring_queue,
             &state.publication_queue,
             &state.error_queue,
         )
@@ -565,15 +546,6 @@ impl RemotePipelineWebApi {
                     WebError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Error getting identification count: {:?}", e),
-                    )
-                })?,
-            storage
-                .get_stage_count(scoring_task::COUNTER_PREFIX, &uuid)
-                .await
-                .map_err(|e| {
-                    WebError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Error getting scoring count: {:?}", e),
                     )
                 })?,
             storage

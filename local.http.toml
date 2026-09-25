@@ -53,13 +53,6 @@ queue_capacity = 100
 queue_url = "http://localhost:8100"
 threads = 16
 
-[scoring]
-num_tasks = 1
-queue_name = "scoring"
-queue_capacity = 100
-queue_url = "http://localhost:8100"
-threads = 1
-
 [publication]
 num_tasks = 1
 queue_name = "publication"

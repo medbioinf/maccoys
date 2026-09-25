@@ -43,13 +43,6 @@ queue_capacity = 10
 queue_url = "http://127.0.0.1:0"
 threads = 16
 
-[scoring]
-num_tasks = 1
-queue_name = "scoring"
-queue_capacity = 10
-queue_url = "http://127.0.0.1:0"
-threads = 1
-
 [publication]
 num_tasks = 1
 queue_name = "publication"

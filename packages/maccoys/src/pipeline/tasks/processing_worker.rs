@@ -15,14 +15,13 @@ use crate::pipeline::{
     errors::pipeline_error::PipelineError,
     messages::{
         error_message::ErrorMessage, identification_message::IdentificationMessage,
-        publication_message::PublicationMessage, scoring_message::ScoringMessage,
+        publication_message::PublicationMessage,
         search_space_generation_message::SearchSpaceGenerationMessage,
     },
     queue::{HttpPipelineQueue, PipelineQueue},
     storage::{PipelineStorage, RedisPipelineStorage},
     tasks::{
         identification_task::IdentificationTask,
-        scoring_task::ScoringTask,
         search_space_generation_task::SearchSpaceGenerationTask,
         task::{backoff_sleep, poll_stage_with_backpressure, Task, BACKOFF_START},
     },
@@ -51,10 +50,7 @@ pub fn loki_tracing_label_value() -> &'static str {
 /// * `local_work_dir` - Local work directory for the identification stage's Comet processes
 /// * `config_file_path` - Path to the configuration file
 ///
-pub async fn run_standalone(
-    local_work_dir: PathBuf,
-    config_file_path: PathBuf,
-) -> Result<(), PipelineError> {
+pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineError> {
     let config = &fs::read_to_string(&config_file_path).map_err(|err| {
         PipelineError::FileReadError(config_file_path.to_string_lossy().to_string(), err)
     })?;
@@ -72,7 +68,6 @@ pub async fn run_standalone(
     );
     let identification_queue =
         Arc::new(HttpPipelineQueue::<IdentificationMessage>::new(&config.identification).await?);
-    let scoring_queue = Arc::new(HttpPipelineQueue::<ScoringMessage>::new(&config.scoring).await?);
     let publication_queue =
         Arc::new(HttpPipelineQueue::<PublicationMessage>::new(&config.publication).await?);
     let error_queue = Arc::new(HttpPipelineQueue::<ErrorMessage>::new(&config.error).await?);
@@ -80,7 +75,6 @@ pub async fn run_standalone(
     let storage = Arc::new(RedisPipelineStorage::new(&config.storage).await?);
 
     let search_space_generation_config = Arc::new(config.search_space_generation.clone());
-    let identification_config = Arc::new(config.identification.clone());
 
     let mut signals = Signals::new([SIGINT]).map_err(PipelineError::SignalHandlerError)?;
 
@@ -97,7 +91,7 @@ pub async fn run_standalone(
     });
 
     let handles: Vec<tokio::task::JoinHandle<()>> = (0..config.num_tasks)
-        .map(|slot_idx| {
+        .map(|_| {
             let ssg_task = SearchSpaceGenerationTask::new(
                 search_space_generation_config.clone(),
                 storage.clone(),
@@ -108,33 +102,21 @@ pub async fn run_standalone(
                 stop_flag.clone(),
             );
             let identification_task = IdentificationTask::new(
-                local_work_dir.join(format!("comet_{}", slot_idx)),
-                identification_config.clone(),
                 storage.clone(),
                 identification_queue.clone(),
-                scoring_queue.clone(),
                 publication_queue.clone(),
                 error_queue.clone(),
                 stop_flag.clone(),
-            );
-            let scoring_task = ScoringTask::new(
-                storage.clone(),
-                scoring_queue.clone(),
-                publication_queue.clone(),
-                error_queue.clone(),
-                stop_flag.clone(),
-                config.scoring.threads,
-                config.scoring.neighbors,
-                config.scoring.effective_memory_safety_margin(),
+                config.identification.effective_memory_safety_margin(),
+                config.identification.neighbors,
+                config.identification.threads,
             );
 
             tokio::spawn(run_slot(
                 ssg_task,
                 identification_task,
-                scoring_task,
                 search_space_generation_queue.clone(),
                 identification_queue.clone(),
-                scoring_queue.clone(),
                 publication_queue.clone(),
                 stop_flag.clone(),
             ))
@@ -217,19 +199,11 @@ async fn run_slot(
     mut identification_task: IdentificationTask<
         RedisPipelineStorage,
         HttpPipelineQueue<IdentificationMessage>,
-        HttpPipelineQueue<ScoringMessage>,
-        HttpPipelineQueue<PublicationMessage>,
-        HttpPipelineQueue<ErrorMessage>,
-    >,
-    mut scoring_task: ScoringTask<
-        RedisPipelineStorage,
-        HttpPipelineQueue<ScoringMessage>,
         HttpPipelineQueue<PublicationMessage>,
         HttpPipelineQueue<ErrorMessage>,
     >,
     search_space_generation_queue: Arc<HttpPipelineQueue<SearchSpaceGenerationMessage>>,
     identification_queue: Arc<HttpPipelineQueue<IdentificationMessage>>,
-    scoring_queue: Arc<HttpPipelineQueue<ScoringMessage>>,
     publication_queue: Arc<HttpPipelineQueue<PublicationMessage>>,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -253,19 +227,11 @@ async fn run_slot(
                     )
                     .await
                 }
-                1 => {
-                    poll_stage_with_backpressure(
-                        scoring_queue.as_ref(),
-                        identification_queue.as_ref(),
-                        |id, msg| identification_task.process_message(id, msg),
-                    )
-                    .await
-                }
                 _ => {
                     poll_stage_with_backpressure(
                         publication_queue.as_ref(),
-                        scoring_queue.as_ref(),
-                        |id, msg| scoring_task.process_message(id, msg),
+                        identification_queue.as_ref(),
+                        |id, msg| identification_task.process_message(id, msg),
                     )
                     .await
                 }

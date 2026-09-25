@@ -14,8 +14,6 @@ pub mod precursor_error;
 pub mod publication_error;
 /// Errors related to the queue
 pub mod queue_error;
-/// Scoring error
-pub mod scoring_error;
 /// Search space generation error
 pub mod search_space_generation_error;
 /// Errors related to the storage

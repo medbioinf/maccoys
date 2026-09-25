@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use super::{
     identification_error::IdentificationError, indexing_error::IndexingError,
-    publication_error::PublicationError, queue_error::QueueError, scoring_error::ScoringError,
+    publication_error::PublicationError, queue_error::QueueError,
     search_space_generation_error::SearchSpaceGenerationError, storage_error::StorageError,
 };
 
@@ -19,8 +19,6 @@ pub enum PipelineError {
     SearchSpaceGenerationError(#[from] SearchSpaceGenerationError),
     #[error("Identification error: {0}")]
     IdentificationError(#[from] IdentificationError),
-    #[error("Scoring error: {0}")]
-    ScoringError(#[from] ScoringError),
     #[error("Publication error: {0}")]
     PublicationError(#[from] PublicationError),
     // Queue errors

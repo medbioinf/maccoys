@@ -39,4 +39,8 @@ pub enum IdentificationError {
     XcorrError(Box<mzscoring::xcorr::error::Error>),
     #[error("Invalid precursor:\n\t{0}")]
     InvalidPrecursor(PrecursorValidationError),
+    #[error("Error in LoOP calculation:\n\t{0}")]
+    LoOPError(#[from] local_outlier_probabilities::error::Error),
+    #[error("Unable to convert PSMs to parquet file: {0}")]
+    ParquetConversionError(Box<crate::peptide_spectrum_match::Error>),
 }

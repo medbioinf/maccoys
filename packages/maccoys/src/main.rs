@@ -24,7 +24,6 @@ use maccoys::pipeline::tasks::identification_task::{self, IdentificationTask};
 use maccoys::pipeline::tasks::indexing_task::{self, IndexingTask};
 use maccoys::pipeline::tasks::processing_worker;
 use maccoys::pipeline::tasks::publication_task::{self, PublicationTask};
-use maccoys::pipeline::tasks::scoring_task::{self, ScoringTask};
 use maccoys::pipeline::tasks::search_space_generation_task::{self, SearchSpaceGenerationTask};
 use maccoys::search_space::search_space_generator::{FastaSearchSpace, SearchSpaceGenerator};
 use macpepdb::mass::to_int as mass_to_int;
@@ -154,15 +153,6 @@ enum PipelineCommand {
     },
     /// Standalone comet search for distributed processing
     Identification {
-        /// Optional temp folder for intermediate files, default: `<system temp folder>/maccoys`
-        #[arg(short, long)]
-        tmp_dir: Option<PathBuf>,
-        /// Path to the indexing configuration file.
-        /// Contains `comet_search`-, `goodness_and_rescoring`- & `storages`-section of the pipeline configuration
-        config_file_path: PathBuf,
-    },
-    /// Standalone goodness and rescoring for distributed processing
-    Scoring {
         /// Path to the indexing configuration file.
         /// Contains `comet_search`-, `goodness_and_rescoring`- & `storages`-section of the pipeline configuration
         config_file_path: PathBuf,
@@ -183,9 +173,6 @@ enum PipelineCommand {
     /// processing. Groups these stages on one worker so idle capacity in one stage's task pool
     /// can be used by another when queue sizes are uneven.
     Processing {
-        /// Optional temp folder for intermediate files, default: `<system temp folder>/maccoys`
-        #[arg(short, long)]
-        tmp_dir: Option<PathBuf>,
         /// Path to the configuration file.
         /// Contains `search_space_generation`-, `identification`-, `scoring`-, `publication`-,
         /// `error`- & `storages`-section of the pipeline configuration
@@ -602,15 +589,8 @@ async fn main() -> Result<()> {
             PipelineCommand::SearchSpaceGeneration { config_file_path } => {
                 SearchSpaceGenerationTask::run_standalone(config_file_path).await?
             }
-            PipelineCommand::Identification {
-                tmp_dir,
-                config_file_path,
-            } => {
-                let tmp_dir = resolve_tmp_dir(tmp_dir);
-                IdentificationTask::run_standalone(tmp_dir, config_file_path).await?
-            }
-            PipelineCommand::Scoring { config_file_path } => {
-                ScoringTask::run_standalone(config_file_path).await?
+            PipelineCommand::Identification { config_file_path } => {
+                IdentificationTask::run_standalone(config_file_path).await?
             }
             PipelineCommand::Publication { config_file_path } => {
                 PublicationTask::run_standalone(config_file_path).await?
@@ -618,12 +598,8 @@ async fn main() -> Result<()> {
             PipelineCommand::Error { config_file_path } => {
                 ErrorTask::run_standalone(config_file_path).await?
             }
-            PipelineCommand::Processing {
-                tmp_dir,
-                config_file_path,
-            } => {
-                let tmp_dir = resolve_tmp_dir(tmp_dir);
-                processing_worker::run_standalone(tmp_dir, config_file_path).await?
+            PipelineCommand::Processing { config_file_path } => {
+                processing_worker::run_standalone(config_file_path).await?
             }
             PipelineCommand::Finalization { config_file_path } => {
                 finalization_worker::run_standalone(config_file_path).await?
@@ -700,12 +676,8 @@ fn pipeline_stage_label(commands: &Commands) -> &'static str {
                 config_file_path: _,
             } => search_space_generation_task::loki_tracing_label_value(),
             PipelineCommand::Identification {
-                tmp_dir: _,
                 config_file_path: _,
             } => identification_task::loki_tracing_label_value(),
-            PipelineCommand::Scoring {
-                config_file_path: _,
-            } => scoring_task::loki_tracing_label_value(),
             PipelineCommand::Publication {
                 config_file_path: _,
             } => publication_task::loki_tracing_label_value(),
@@ -713,7 +685,6 @@ fn pipeline_stage_label(commands: &Commands) -> &'static str {
                 config_file_path: _,
             } => error_task::loki_tracing_label_value(),
             PipelineCommand::Processing {
-                tmp_dir: _,
                 config_file_path: _,
             } => processing_worker::loki_tracing_label_value(),
             PipelineCommand::Finalization {

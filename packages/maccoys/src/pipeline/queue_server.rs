@@ -23,7 +23,6 @@ use crate::pipeline::configuration::RemoteEntypointConfiguration;
 use crate::pipeline::messages::error_message::ErrorMessage;
 use crate::pipeline::messages::identification_message::IdentificationMessage;
 use crate::pipeline::messages::publication_message::PublicationMessage;
-use crate::pipeline::messages::scoring_message::ScoringMessage;
 use crate::pipeline::messages::search_space_generation_message::SearchSpaceGenerationMessage;
 use crate::pipeline::queue::{LocalPipelineQueue, SerializableLocalPipelineQueue};
 use crate::pipeline::{
@@ -119,7 +118,6 @@ macro_rules! queue_namespace {
                         config.index.queue_capacity,
                         config.search_space_generation.queue_capacity,
                         config.identification.queue_capacity,
-                        config.scoring.queue_capacity,
                         config.publication.queue_capacity,
                         config.error.queue_capacity,
                         config.queueing.message_timeout,
@@ -319,7 +317,6 @@ queue_namespace! {
     IndexingMessage,
     SearchSpaceGenerationMessage,
     IdentificationMessage,
-    ScoringMessage,
     PublicationMessage,
     ErrorMessage
 }

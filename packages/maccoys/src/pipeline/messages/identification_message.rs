@@ -18,7 +18,6 @@ use crate::{
 
 use super::{
     error_message::ErrorMessage, is_message::IsMessage, publication_message::PublicationMessage,
-    scoring_message::ScoringMessage,
 };
 
 const ID_PREFIX: &str = "maccoys_itentification_message";
@@ -130,24 +129,34 @@ impl IdentificationMessage {
         )
     }
 
-    /// Converts the message into a scoring message
+    /// Create publication message for the PSMs
     ///
     /// # Arguments
-    /// * `psms` - The PSMs to be used for scoring
+    /// * `file_path` - The relative path to the file to write content to
+    /// * `psms` - The PSMs to write to the Parquet file
     ///
-    pub fn into_scoring_message(
-        &self,
+    pub async fn into_final_publication_message(
+        self,
+        file_path: PathBuf,
         psms: PeptideSpectrumMatchCollection,
-    ) -> Result<ScoringMessage, IdentificationError> {
-        let precursor = self
-            .precursor()
-            .map_err(IdentificationError::InvalidPrecursor)?;
-        Ok(ScoringMessage::new(
-            self.uuid.clone(),
-            self.ms_run_name.clone(),
-            self.spectrum_id.clone(),
-            precursor.clone(),
-            psms,
+    ) -> Result<PublicationMessage, (Self, IdentificationError)> {
+        // Lets assume the Parquet file has roughly half the same size as the PSMs due to compression
+        let mut content: Vec<u8> = Vec::with_capacity(psms.size() / 2);
+
+        if let Err(err) = psms.write_parquet(&mut content).await {
+            return Err((
+                self,
+                IdentificationError::ParquetConversionError(Box::new(err)),
+            ));
+        }
+
+        Ok(PublicationMessage::new(
+            self.uuid,
+            self.ms_run_name,
+            self.spectrum_id,
+            file_path,
+            true,
+            content,
         ))
     }
 }

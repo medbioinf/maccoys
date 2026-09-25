@@ -10,7 +10,5 @@ pub mod indexing_message;
 pub mod is_message;
 /// Publication message
 pub mod publication_message;
-/// Scoring message
-pub mod scoring_message;
 /// Search space generation message
 pub mod search_space_generation_message;

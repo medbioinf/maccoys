@@ -10,6 +10,25 @@ pub const SCORING_QUEUE_KEY: &str = "scoring";
 pub const PUBLICATION_QUEUE_KEY: &str = "publication";
 pub const ERROR_QUEUE_KEY: &str = "publication";
 
+/// Default number of neighbors for LoOP score
+///
+pub const DEFAULT_SCORING_NEIGHBORS: usize = 20;
+
+/// Default scoring memory safty margin for LoOP
+///
+pub const DEFAULT_SCORING_MEMORY_SAFETY_MARGIN: f64 = 0.5;
+
+/// Returns default number of neighbors for LoOP score
+///
+fn default_scoring_neighbors() -> usize {
+    DEFAULT_SCORING_NEIGHBORS
+}
+
+/// Returns default scoring memory safty margin for LoOP
+fn default_scoring_memory_safety_margin() -> f64 {
+    DEFAULT_SCORING_MEMORY_SAFETY_MARGIN
+}
+
 /// Search paramerter
 ///
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -138,25 +157,6 @@ pub struct IdentificationTaskConfiguration {
     pub general: TaskConfiguration,
     /// Number of threads to use
     pub threads: usize,
-}
-
-impl Deref for IdentificationTaskConfiguration {
-    type Target = TaskConfiguration;
-
-    fn deref(&self) -> &TaskConfiguration {
-        &self.general
-    }
-}
-
-/// Comet configuration
-///
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
-pub struct ScoringTaskConfiguration {
-    /// General task configuration
-    #[serde(flatten)]
-    pub general: TaskConfiguration,
-    /// Number of threads to use
-    pub threads: usize,
     /// Number of neighbors to use for the LoOP scoring. Kept small (LoOP/LOF practice is
     /// typically k=10-50) since the underlying crate's memory use for the neighbor-index
     /// buffers scales with `num_psms * neighbors`.
@@ -175,15 +175,7 @@ pub struct ScoringTaskConfiguration {
     pub memory_safety_margin: f64,
 }
 
-fn default_scoring_neighbors() -> usize {
-    20
-}
-
-fn default_scoring_memory_safety_margin() -> f64 {
-    0.5
-}
-
-impl ScoringTaskConfiguration {
+impl IdentificationTaskConfiguration {
     /// [`Self::memory_safety_margin`] divided by the number of scoring tasks that can run
     /// concurrently (`general.num_tasks`), since each one independently checks *currently
     /// available* memory and could otherwise all decide there's enough room for their own
@@ -194,7 +186,7 @@ impl ScoringTaskConfiguration {
     }
 }
 
-impl Deref for ScoringTaskConfiguration {
+impl Deref for IdentificationTaskConfiguration {
     type Target = TaskConfiguration;
 
     fn deref(&self) -> &TaskConfiguration {
@@ -241,8 +233,6 @@ pub struct PipelineConfiguration {
     pub search_space_generation: SearchSpaceGenerationTaskConfiguration,
     /// Identification task configuration
     pub identification: IdentificationTaskConfiguration,
-    /// scoring task configuration
-    pub scoring: ScoringTaskConfiguration,
     /// Publication task configuration
     pub publication: TaskConfiguration,
     /// Error task configuration
@@ -272,7 +262,6 @@ impl PipelineConfiguration {
             index: self.index.clone(),
             search_space_generation: self.search_space_generation.clone(),
             identification: self.identification.clone(),
-            scoring: self.scoring.clone(),
             publication: self.publication.clone(),
             error: self.error.clone(),
             storage: self.storage.clone(),
@@ -315,17 +304,8 @@ impl Default for PipelineConfiguration {
                     queue_url: None,
                 },
                 threads: 2,
-            },
-            scoring: ScoringTaskConfiguration {
-                general: TaskConfiguration {
-                    num_tasks: 2,
-                    queue_name: SCORING_QUEUE_KEY.to_string(),
-                    queue_capacity: 100,
-                    queue_url: None,
-                },
-                threads: 1,
-                neighbors: default_scoring_neighbors(),
-                memory_safety_margin: default_scoring_memory_safety_margin(),
+                neighbors: DEFAULT_SCORING_NEIGHBORS,
+                memory_safety_margin: DEFAULT_SCORING_MEMORY_SAFETY_MARGIN,
             },
             publication: TaskConfiguration {
                 num_tasks: 1,
@@ -358,8 +338,6 @@ pub struct RemoteEntypointConfiguration {
     pub search_space_generation: SearchSpaceGenerationTaskConfiguration,
     /// Identification task configuration
     pub identification: IdentificationTaskConfiguration,
-    /// scoring task configuration
-    pub scoring: ScoringTaskConfiguration,
     /// Publication task configuration
     pub publication: TaskConfiguration,
     /// Error task configuration
@@ -412,8 +390,6 @@ pub struct StandaloneSearchSpaceGenerationConfiguration {
 pub struct StandaloneIdentificationConfiguration {
     /// Comet search task configuration
     pub identification: IdentificationTaskConfiguration,
-    /// Goodness and rescoring task configuration
-    pub scoring: ScoringTaskConfiguration,
     /// Publication task configuration
     pub publication: TaskConfiguration,
     /// Error task configuration
@@ -443,22 +419,6 @@ pub struct StandaloneProcessingConfiguration {
     pub search_space_generation: SearchSpaceGenerationTaskConfiguration,
     /// Identification task configuration
     pub identification: IdentificationTaskConfiguration,
-    /// Scoring task configuration
-    pub scoring: ScoringTaskConfiguration,
-    /// Publication task configuration
-    pub publication: TaskConfiguration,
-    /// Error task configuration
-    pub error: TaskConfiguration,
-    /// Storage configuration
-    pub storage: PipelineStorageConfiguration,
-}
-
-/// Configuration for standalone indexing
-///
-#[derive(serde::Deserialize, Debug, Clone)]
-pub struct StandaloneScoringConfiguration {
-    /// Scoring task configuration
-    pub scoring: ScoringTaskConfiguration,
     /// Publication task configuration
     pub publication: TaskConfiguration,
     /// Error task configuration

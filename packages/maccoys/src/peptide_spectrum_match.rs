@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    peptide_arena::PeptideArena, pipeline::tasks::scoring_task::FEATURES as LOOP_FEATURES,
+    peptide_arena::PeptideArena, pipeline::tasks::identification_task::FEATURES as LOOP_FEATURES,
 };
 
 /// Key under which the [`PsmCollectionMetadata`] is stored in the parquet file's
