@@ -8,7 +8,7 @@ use std::{
 };
 
 use signal_hook::{consts::SIGINT, iterator::Signals};
-use tracing::{error, info};
+use tracing::info;
 
 use crate::pipeline::{
     configuration::StandaloneProcessingConfiguration,
@@ -23,13 +23,9 @@ use crate::pipeline::{
     tasks::{
         identification_task::IdentificationTask,
         search_space_generation_task::SearchSpaceGenerationTask,
-        task::{backoff_sleep, poll_stage_with_backpressure, Task, BACKOFF_START},
+        task::Task,
     },
 };
-
-/// Number of stages a worker slot round-robins across: search space generation,
-/// identification, scoring.
-const STAGE_COUNT: usize = 3;
 
 /// Label used for Loki tracing, identifying this process as the combined processing worker.
 /// Free function mirroring the per-task `loki_tracing_label_value` functions, since this
@@ -39,15 +35,14 @@ pub fn loki_tracing_label_value() -> &'static str {
     "maccoys_processing"
 }
 
-/// Runs search space generation, identification and scoring in one process. Each worker slot
-/// round-robins across the three stages, skipping a stage when its outgoing queue is full, so
-/// idle capacity in one stage's slot share flows to a busier stage instead of sitting idle in
-/// a per-stage pool. Standalone entrypoint used by the `maccoys pipeline processing` CLI
+/// Runs search space generation and identification (incl. scoring) in one process, as two
+/// independent task pools: search space generation is I/O-bound (waiting on MaCPepDB) while
+/// identification is CPU-bound, so search space generation keeps the identification queue
+/// filled without taking away identification slots. Standalone entrypoint used by the `maccoys pipeline processing` CLI
 /// command; always talks to the HTTP queue broker and Redis storage, mirroring each individual
 /// stage's own `run_standalone`.
 ///
 /// # Arguments
-/// * `local_work_dir` - Local work directory for the identification stage's Comet processes
 /// * `config_file_path` - Path to the configuration file
 ///
 pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineError> {
@@ -90,9 +85,9 @@ pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineErr
         }
     });
 
-    let handles: Vec<tokio::task::JoinHandle<()>> = (0..config.num_tasks)
-        .map(|_| {
-            let ssg_task = SearchSpaceGenerationTask::new(
+    let search_space_generation_handles = (0..config.search_space_generation.num_tasks).map(|_| {
+        tokio::spawn(
+            SearchSpaceGenerationTask::new(
                 search_space_generation_config.clone(),
                 storage.clone(),
                 search_space_generation_queue.clone(),
@@ -100,8 +95,14 @@ pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineErr
                 publication_queue.clone(),
                 error_queue.clone(),
                 stop_flag.clone(),
-            );
-            let identification_task = IdentificationTask::new(
+            )
+            .run_with_slot_limit(),
+        )
+    });
+
+    let identification_handles = (0..config.num_tasks).map(|_| {
+        tokio::spawn(
+            IdentificationTask::new(
                 storage.clone(),
                 identification_queue.clone(),
                 publication_queue.clone(),
@@ -110,17 +111,13 @@ pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineErr
                 config.identification.effective_memory_safety_margin(),
                 config.identification.neighbors,
                 config.identification.threads,
-            );
+            )
+            .run(),
+        )
+    });
 
-            tokio::spawn(run_slot(
-                ssg_task,
-                identification_task,
-                search_space_generation_queue.clone(),
-                identification_queue.clone(),
-                publication_queue.clone(),
-                stop_flag.clone(),
-            ))
-        })
+    let handles: Vec<tokio::task::JoinHandle<()>> = search_space_generation_handles
+        .chain(identification_handles)
         .collect();
 
     for handle in handles {
@@ -128,123 +125,4 @@ pub async fn run_standalone(config_file_path: PathBuf) -> Result<(), PipelineErr
     }
 
     Ok(())
-}
-
-/// Polls the search space generation stage of a round-robin worker slot: skips the stage (like
-/// [`poll_stage_with_backpressure`]) if `outgoing` is full, and also skips it (rather than
-/// blocking the shared slot) if `ssg_task`'s concurrency limiter has no free slot right now -
-/// the message is left untouched in `incoming` either way, so a sibling stage sharing this slot
-/// can still make progress. Kept specific to this one stage/concrete instantiation rather than
-/// folded into the generic `poll_stage_with_backpressure`, since no other stage needs a
-/// concurrency limiter.
-///
-async fn poll_search_space_generation_stage(
-    outgoing: &HttpPipelineQueue<IdentificationMessage>,
-    incoming: &HttpPipelineQueue<SearchSpaceGenerationMessage>,
-    ssg_task: &mut SearchSpaceGenerationTask<
-        RedisPipelineStorage,
-        HttpPipelineQueue<SearchSpaceGenerationMessage>,
-        HttpPipelineQueue<IdentificationMessage>,
-        HttpPipelineQueue<PublicationMessage>,
-        HttpPipelineQueue<ErrorMessage>,
-    >,
-) -> bool {
-    match outgoing.is_full().await {
-        Ok(true) => return false,
-        Ok(false) => {}
-        Err(e) => {
-            error!("{}", e);
-            return false;
-        }
-    }
-
-    let lease = match ssg_task.try_acquire_slot().await {
-        Some(lease) => lease,
-        None => return false,
-    };
-
-    match incoming.pop().await {
-        Ok(Some((message_id, message))) => {
-            ssg_task.process_message(message_id, message).await;
-            ssg_task.release_slot(lease).await;
-            true
-        }
-        Ok(None) => {
-            ssg_task.release_slot(lease).await;
-            false
-        }
-        Err(e) => {
-            error!("{}", e);
-            ssg_task.release_slot(lease).await;
-            false
-        }
-    }
-}
-
-/// One worker slot's loop: round-robins across search space generation, identification and
-/// scoring, skipping a stage when its outgoing queue is full (via
-/// [`poll_stage_with_backpressure`]) so this slot never blocks on a saturated downstream while
-/// a sibling stage still has room to make progress. Only backs off once a full round finds no
-/// actionable work at all.
-///
-#[allow(clippy::too_many_arguments)]
-async fn run_slot(
-    mut ssg_task: SearchSpaceGenerationTask<
-        RedisPipelineStorage,
-        HttpPipelineQueue<SearchSpaceGenerationMessage>,
-        HttpPipelineQueue<IdentificationMessage>,
-        HttpPipelineQueue<PublicationMessage>,
-        HttpPipelineQueue<ErrorMessage>,
-    >,
-    mut identification_task: IdentificationTask<
-        RedisPipelineStorage,
-        HttpPipelineQueue<IdentificationMessage>,
-        HttpPipelineQueue<PublicationMessage>,
-        HttpPipelineQueue<ErrorMessage>,
-    >,
-    search_space_generation_queue: Arc<HttpPipelineQueue<SearchSpaceGenerationMessage>>,
-    identification_queue: Arc<HttpPipelineQueue<IdentificationMessage>>,
-    publication_queue: Arc<HttpPipelineQueue<PublicationMessage>>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let mut backoff = BACKOFF_START;
-    let mut start_stage = 0usize;
-
-    'idle_loop: loop {
-        if stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-
-        for offset in 0..STAGE_COUNT {
-            let stage = (start_stage + offset) % STAGE_COUNT;
-
-            let did_work = match stage {
-                0 => {
-                    poll_search_space_generation_stage(
-                        identification_queue.as_ref(),
-                        search_space_generation_queue.as_ref(),
-                        &mut ssg_task,
-                    )
-                    .await
-                }
-                _ => {
-                    poll_stage_with_backpressure(
-                        publication_queue.as_ref(),
-                        identification_queue.as_ref(),
-                        |id, msg| identification_task.process_message(id, msg),
-                    )
-                    .await
-                }
-            };
-
-            if did_work {
-                backoff = BACKOFF_START;
-                start_stage = (stage + 1) % STAGE_COUNT;
-                continue 'idle_loop;
-            }
-        }
-
-        // No stage had both a pending message and room downstream; back off before rescanning.
-        backoff = backoff_sleep(backoff).await;
-    }
 }

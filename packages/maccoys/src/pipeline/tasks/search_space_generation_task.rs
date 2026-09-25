@@ -188,11 +188,10 @@ where
     }
 
     /// Same loop as [`Task::run`], except a slot under `config.max_concurrent` (if configured)
-    /// is acquired before popping each message and released once it's been processed. Waiting
-    /// for a slot here blocks only this task instance - each instance of this task type is
-    /// always spawned as its own independent worker (never sharing a round-robin slot with
-    /// other stages, unlike the grouped `processing_worker`), so blocking with backoff is fine
-    /// and mirrors the existing empty-queue backoff below.
+    /// is acquired before popping each message and released once it's been processed. No slot
+    /// is acquired while the identification queue is full, so a globally limited slot isn't
+    /// held while only waiting for downstream room. Waiting here blocks only this task
+    /// instance, so blocking with backoff is fine and mirrors the empty-queue backoff below.
     ///
     pub(crate) async fn run_with_slot_limit(mut self)
     where
@@ -200,9 +199,23 @@ where
     {
         let mut pop_backoff = BACKOFF_START;
         let mut acquire_backoff = BACKOFF_START;
+        let mut full_backoff = BACKOFF_START;
         'message_loop: loop {
             if self.stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
+            }
+
+            match self.identification_queue.is_full().await {
+                Ok(false) => full_backoff = BACKOFF_START,
+                Ok(true) => {
+                    full_backoff = backoff_sleep(full_backoff).await;
+                    continue 'message_loop;
+                }
+                Err(e) => {
+                    error!("{}", e);
+                    full_backoff = backoff_sleep(full_backoff).await;
+                    continue 'message_loop;
+                }
             }
 
             let lease = loop {

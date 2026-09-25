@@ -48,9 +48,8 @@ all:
           - <FOLDER_FOR_SEARCH_RESULTS>:/searches
       hosts:
 
-    # Processing hosts: search space generation, identification & scoring grouped on one
-    # worker so idle capacity in one stage's task pool can be used by another when queue
-    # sizes are uneven.
+    # Processing hosts: search space generation & identification (incl. scoring) running as
+    # independent task pools on one worker.
     processing:
       hosts:
 

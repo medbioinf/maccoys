@@ -169,12 +169,12 @@ enum PipelineCommand {
         /// Contains `goodness_and_rescoring`-, `cleanup`- & `storages`-section of the pipeline configuration
         config_file_path: PathBuf,
     },
-    /// Combined search space generation, identification & scoring worker for distributed
-    /// processing. Groups these stages on one worker so idle capacity in one stage's task pool
-    /// can be used by another when queue sizes are uneven.
+    /// Combined search space generation & identification (incl. scoring) worker for
+    /// distributed processing. Runs both stages as independent task pools on one worker, so
+    /// search space generation keeps the identification queue filled.
     Processing {
         /// Path to the configuration file.
-        /// Contains `search_space_generation`-, `identification`-, `scoring`-, `publication`-,
+        /// Contains `search_space_generation`-, `identification`-, `publication`-,
         /// `error`- & `storages`-section of the pipeline configuration
         config_file_path: PathBuf,
     },

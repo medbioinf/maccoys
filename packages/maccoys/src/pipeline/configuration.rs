@@ -398,21 +398,18 @@ pub struct StandaloneIdentificationConfiguration {
     pub storage: PipelineStorageConfiguration,
 }
 
-/// Configuration for the combined processing worker, which runs search space generation,
-/// identification and scoring in one process. Each worker slot round-robins across the three
-/// stages, skipping a stage when its outgoing queue is full, so idle capacity in one stage
-/// flows to a busier one instead of sitting idle in a per-stage pool.
+/// Configuration for the combined processing worker, which runs search space generation and
+/// identification (incl. scoring) in one process as two independent task pools.
 ///
-/// The `num_tasks` field inside `search_space_generation`/`identification`/`scoring` below is
-/// ignored by this worker (there is no longer a separate pool per stage); only their queue
-/// name/capacity/url, and where present `threads`, are used. The shared pool size comes from
-/// the top-level `processing_num_tasks` TOML key instead (renamed so it doesn't collide with
-/// [`StandaloneFinalizationConfiguration`]'s own top-level `num_tasks` when both structs are
-/// deserialized from the same shared config file).
+/// The search space generation pool size is `search_space_generation.num_tasks`. The
+/// identification pool size comes from the top-level `processing_num_tasks` TOML key instead
+/// of `identification.num_tasks`, which is ignored by this worker (renamed so it doesn't
+/// collide with [`StandaloneFinalizationConfiguration`]'s own top-level `num_tasks` when both
+/// structs are deserialized from the same shared config file).
 ///
 #[derive(serde::Deserialize, Debug, Clone)]
 pub struct StandaloneProcessingConfiguration {
-    /// Size of the worker pool shared across all three stages
+    /// Size of the identification task pool
     #[serde(rename = "processing_num_tasks")]
     pub num_tasks: usize,
     /// Search space generation task configuration
