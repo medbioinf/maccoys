@@ -1,6 +1,5 @@
 use std::{borrow::Cow, io::Write, sync::Arc};
 
-use local_outlier_probabilities::PointSource;
 use macpepdb::mass::mass_to_charge_to_dalton;
 use mzdata::spectrum::{IonProperties, Precursor, PrecursorSelection};
 use parquet::{
@@ -18,9 +17,7 @@ use parquet::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{
-    peptide_arena::PeptideArena, pipeline::tasks::identification_task::FEATURES as LOOP_FEATURES,
-};
+use crate::peptide_arena::PeptideArena;
 
 /// Key under which the [`PsmCollectionMetadata`] is stored in the parquet file's
 /// key-value metadata (footer), since `scan_id`/`precursor`/`experimental_mass`
@@ -146,15 +143,6 @@ impl<'a> PeptideSpectrumMatch<'a> {
     pub fn loop_score(&self) -> Option<f64> {
         self.loop_score
     }
-
-    /// Returns the ratio of matched ions to total ions
-    pub fn ions_matched_ratio(&self) -> u64 {
-        self.ions_matched.checked_div(self.ions_total).unwrap_or(0)
-    }
-
-    pub fn mass_error(&self) -> f64 {
-        self.experimental_mass - self.theoretical_mass
-    }
 }
 
 /// Collection of peptide-spectrum matches (PSMs) for a single spectrum/precursor.
@@ -183,12 +171,6 @@ pub struct PeptideSpectrumMatchCollection {
     second_theoretical_mass_col: Vec<f64>,
     loop_score_col: Option<Vec<f64>>,
     msamanda_col: Vec<f64>,
-    /// Flat, row-major cache of the `LOOP_FEATURES.len()` LoOP features per row (row `idx`
-    /// at `[idx*dim..idx*dim+dim]`), built once by [`Self::prepare_loop_features`] so
-    /// [`PointSource::point`] can borrow instead of allocating a `Vec` per call. Derived
-    /// from the other columns, so it's excluded from `PartialEq` and never (de)serialized.
-    #[serde(skip)]
-    loop_feature_buffer: Option<Vec<f64>>,
 }
 
 impl PartialEq for PeptideSpectrumMatchCollection {
@@ -250,7 +232,6 @@ impl PeptideSpectrumMatchCollection {
             second_theoretical_mass_col: vec![f64::NAN; peptides.len()],
             loop_score_col: None,
             msamanda_col: vec![f64::NAN; peptides.len()],
-            loop_feature_buffer: None,
             peptides,
         }
     }
@@ -363,23 +344,6 @@ impl PeptideSpectrumMatchCollection {
         retain_by_mask(&mut self.msamanda_col, keep);
     }
 
-    /// Builds the flat, row-major LoOP-feature cache consumed by [`PointSource::point`],
-    /// from the current (final) row set. Must be called after any row-count-changing
-    /// operation (e.g. [`Self::retain_scored`] / [`Self::truncate_to_top_by_xcorr`]) and
-    /// before this collection is passed to `local_outlier_probabilities`.
-    ///
-    pub fn prepare_loop_features(&mut self) {
-        let mut buffer = Vec::with_capacity(self.len() * LOOP_FEATURES.len());
-        for idx in 0..self.len() {
-            buffer.push(self.xcorr_col[idx]);
-            buffer.push(self.ions_matched_col[idx] as f64 / self.ions_total_col[idx] as f64);
-            buffer.push((self.theoretical_mass_col[idx] - self.experimental_mass).abs());
-            buffer.push(self.msamanda_col[idx]);
-        }
-        debug_assert_eq!(buffer.len(), self.len() * LOOP_FEATURES.len());
-        self.loop_feature_buffer = Some(buffer);
-    }
-
     pub fn len(&self) -> usize {
         self.peptides.len()
     }
@@ -476,10 +440,6 @@ impl PeptideSpectrumMatchCollection {
                 .loop_score_col
                 .as_ref()
                 .map_or(0, |col| col.capacity() * std::mem::size_of::<f64>())
-            + self
-                .loop_feature_buffer
-                .as_ref()
-                .map_or(0, |buffer| buffer.capacity() * std::mem::size_of::<f64>())
     }
 
     pub async fn write_parquet<W: Write + Send>(&self, writer: W) -> Result<(), Error> {
@@ -747,7 +707,6 @@ impl PeptideSpectrumMatchCollection {
             second_theoretical_mass_col,
             loop_score_col,
             msamanda_col,
-            loop_feature_buffer: None,
         })
     }
 
@@ -761,29 +720,6 @@ impl PeptideSpectrumMatchCollection {
     ) -> Result<ColumnReaderImpl<T>, Error> {
         T::get_column_reader(row_group_reader.get_column_reader(index)?)
             .ok_or(Error::InvalidColumn(column_name))
-    }
-}
-
-impl PointSource<f64> for PeptideSpectrumMatchCollection {
-    fn len(&self) -> usize {
-        PeptideSpectrumMatchCollection::len(self)
-    }
-
-    fn dim(&self) -> usize {
-        LOOP_FEATURES.len()
-    }
-
-    fn point(
-        &self,
-        idx: usize,
-    ) -> Result<Cow<'_, [f64]>, local_outlier_probabilities::error::Error> {
-        let buffer = self
-            .loop_feature_buffer
-            .as_deref()
-            .expect("prepare_loop_features must be called before scoring");
-
-        let dim = LOOP_FEATURES.len();
-        Ok(Cow::Borrowed(&buffer[idx * dim..idx * dim + dim]))
     }
 }
 
@@ -937,73 +873,6 @@ mod tests {
             );
         }
         psms
-    }
-
-    #[test]
-    fn test_prepare_loop_features_matches_point() {
-        let mut psms = psms_with_xcorr(&[1.0, 2.0, 3.0]);
-        psms.prepare_loop_features();
-
-        for idx in 0..psms.len() {
-            let point = PointSource::point(&psms, idx).unwrap();
-            assert_eq!(point[0], psms.xcorr_col()[idx]);
-            assert_eq!(
-                point[1],
-                psms.ions_matched_col()[idx] as f64 / psms.ions_total_col()[idx] as f64
-            );
-            assert_eq!(
-                point[2],
-                (psms.theoretical_mass_col()[idx] - psms.experimental_mass()).abs()
-            );
-            assert_eq!(point[3], psms.msamanda_col()[idx]);
-            assert_eq!(point.len(), LOOP_FEATURES.len());
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "prepare_loop_features must be called before scoring")]
-    fn test_point_without_prepare_loop_features_panics() {
-        let psms = psms_with_xcorr(&[1.0]);
-        let _ = PointSource::point(&psms, 0);
-    }
-
-    #[test]
-    fn test_loop_feature_buffer_excluded_from_serde() {
-        // Unlike `psms_with_xcorr`, uses distinct min/max theoretical mass so
-        // `second_theoretical_mass_col` is `Some(_)` rather than the `f64::NAN` sentinel:
-        // serde_json serializes `NaN` as `null`, which the derived `Deserialize` can't read
-        // back into a plain `f64` — an unrelated, pre-existing quirk of NaN-sentinel columns
-        // under JSON that this test isn't about, so it's avoided here.
-        let mut peptide_arena = PeptideArena::new();
-        peptide_arena.push("PEPTIDE0");
-        peptide_arena.push("PEPTIDE1");
-        let mut psms = PeptideSpectrumMatchCollection::with_capacity(
-            "scan_1".to_string(),
-            test_precursor(500.25, 2),
-            peptide_arena,
-        );
-        set_scoring_result_at_index(&mut psms, 0, scoring_result(1.0, 10, 5, 999.5, 999.9), 10.0);
-        set_scoring_result_at_index(&mut psms, 1, scoring_result(2.0, 10, 5, 999.5, 999.9), 20.0);
-        psms.prepare_loop_features();
-        assert!(psms.loop_feature_buffer.is_some());
-
-        let serialized = serde_json::to_string(&psms).unwrap();
-        assert!(!serialized.contains("loop_feature_buffer"));
-
-        let deserialized: PeptideSpectrumMatchCollection =
-            serde_json::from_str(&serialized).unwrap();
-        assert!(deserialized.loop_feature_buffer.is_none());
-    }
-
-    #[test]
-    fn test_partial_eq_ignores_loop_feature_buffer() {
-        let mut with_buffer = psms_with_xcorr(&[1.0, 2.0]);
-        with_buffer.prepare_loop_features();
-        let without_buffer = psms_with_xcorr(&[1.0, 2.0]);
-
-        assert!(with_buffer.loop_feature_buffer.is_some());
-        assert!(without_buffer.loop_feature_buffer.is_none());
-        assert_eq!(with_buffer, without_buffer);
     }
 
     #[test]

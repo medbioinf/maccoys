@@ -4,6 +4,10 @@ use super::{precursor_error::PrecursorValidationError, storage_error::StorageErr
 
 #[derive(Error, Debug)]
 pub enum IdentificationError {
+    #[error("Feature length mismatch")]
+    FeatureLengthMismatch,
+    #[error("Scaling feature is empty")]
+    RobustScaling,
     #[error("No comet configuration in storage")]
     NoCometCongigurationInStorageError(),
     #[error("Unable to get comet configuration from storage:\n\t{0}")]

@@ -1,10 +1,11 @@
 use std::{
+    borrow::Cow,
     fs,
     path::PathBuf,
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
-use local_outlier_probabilities::local_outlier_probabilities;
+use local_outlier_probabilities::{local_outlier_probabilities, PointSource};
 use metrics::counter;
 use mzcore::{
     quantities::Tolerance,
@@ -23,7 +24,13 @@ use mzscoring::{
     },
 };
 use ordered_float::OrderedFloat;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::{
+    iter::{
+        IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+        IntoParallelRefMutIterator, ParallelIterator,
+    },
+    slice::ParallelSliceMut,
+};
 use sysinfo::System;
 use tracing::{error, info};
 
@@ -651,10 +658,28 @@ pub fn run_loop_score(
         }
     }
 
-    psms.prepare_loop_features();
+    let scaled_feature_buffer = thread_pool.install(|| {
+        ScaledFeatureBuffer::new(&[
+            psms.xcorr_col(),
+            // ions matched ratio
+            &psms
+                .ions_matched_col()
+                .par_iter()
+                .zip(psms.ions_total_col())
+                .map(|(matched, total)| *matched as f64 / *total as f64)
+                .collect::<Vec<_>>(),
+            // mass_error
+            &psms
+                .theoretical_mass_col()
+                .par_iter()
+                .map(|theoretical_mass| theoretical_mass - psms.experimental_mass())
+                .collect::<Vec<_>>(),
+            psms.msamanda_col(),
+        ])
+    })?;
 
-    let loop_score =
-        thread_pool.install(|| local_outlier_probabilities(psms, neighbors, 3, None))?;
+    let loop_score = thread_pool
+        .install(|| local_outlier_probabilities(&scaled_feature_buffer, neighbors, 3, None))?;
 
     psms.set_loop_score_col(loop_score);
 
@@ -678,4 +703,167 @@ fn estimate_loop_memory_bytes(num_psms: usize, neighbors: usize) -> usize {
 fn max_psms_for_memory_budget(budget_bytes: usize, neighbors: usize) -> usize {
     let bytes_per_psm = 2 * neighbors * std::mem::size_of::<usize>() + LOOP_FIXED_BYTES_PER_PSM;
     budget_bytes / bytes_per_psm
+}
+
+struct ScaledFeatureBuffer {
+    /// Number of features
+    dim: usize,
+    /// Number of points
+    len: usize,
+    buffer: Vec<f64>,
+}
+
+impl ScaledFeatureBuffer {
+    /// Creates the flat buffer with the given features and applies robust scaling (median, irq) to each features.
+    /// Some of the underlaying methods using Rayon to parralelize operation.
+    ///
+    pub fn new(features: &[&[f64]]) -> Result<Self, IdentificationError> {
+        if !features.iter().all(|f| f.len() == features[0].len()) {
+            return Err(IdentificationError::FeatureLengthMismatch);
+        }
+
+        let dim = features.len();
+        let len = features[0].len();
+        let mut buffer = vec![f64::NAN; features.len() * len];
+
+        for (feature_offset, feature) in features.iter().enumerate() {
+            let scaled_feature: Vec<f64> =
+                Self::robust_scaling(feature).ok_or(IdentificationError::RobustScaling)?;
+
+            scaled_feature
+                .into_iter()
+                .zip((feature_offset..buffer.len()).step_by(dim))
+                .for_each(|(scaled_value, i)| buffer[i] = scaled_value);
+        }
+
+        Ok(Self { buffer, len, dim })
+    }
+
+    fn quartiles(data: &mut [f64]) -> Option<(f64, f64, f64)> {
+        if data.is_empty() {
+            return None;
+        }
+
+        // Sort the vector (f64 doesn't implement Ord, so we use partial_cmp)
+        data.par_sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let quantile = |q: f64| -> f64 {
+            let idx = q * (data.len() - 1) as f64;
+            let lhs = idx.floor() as usize;
+            let rhs = idx.ceil() as usize;
+
+            if lhs == rhs {
+                data[lhs]
+            } else {
+                let weight = idx - lhs as f64;
+                data[lhs] * (1.0 - weight) + data[rhs] * weight
+            }
+        };
+
+        Some((quantile(0.25), quantile(0.50), quantile(0.75)))
+    }
+
+    fn robust_scaling(data: &[f64]) -> Option<Vec<f64>> {
+        let mut data_clone = data.to_vec();
+
+        let (q1, median, q3) = Self::quartiles(&mut data_clone)?;
+        let iqr = q3 - q1;
+
+        if iqr == 0.0 {
+            return None;
+        }
+
+        data.par_iter()
+            .zip(data_clone.par_iter_mut())
+            .for_each(|(value, target)| *target = (value - median) / iqr);
+
+        Some(data_clone)
+    }
+}
+
+impl PointSource<f64> for ScaledFeatureBuffer {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn point(
+        &self,
+        idx: usize,
+    ) -> Result<Cow<'_, [f64]>, local_outlier_probabilities::error::Error> {
+        Ok(Cow::Borrowed(
+            &self.buffer[idx * self.dim..idx * self.dim + self.dim],
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scaled_feature_buffer() {
+        let feature1 = vec![1.0, 2.0, 3.0, 4.0];
+        let feature2 = vec![40.0, 30.0, 60.1, 10.0];
+        let feature3 = vec![5.1, 2.3, 4.1, 20.7];
+
+        let features = vec![
+            feature1.as_slice(),
+            feature2.as_slice(),
+            feature3.as_slice(),
+        ];
+
+        let sclaed_feature_buffer = ScaledFeatureBuffer::new(&features).unwrap();
+
+        let expected_buffer: &[f64] = &[
+            -1.0,
+            0.24968789013732837,
+            0.09345794392523364,
+            -0.3333333333333333,
+            -0.24968789013732837,
+            -0.4299065420560747,
+            0.3333333333333333,
+            1.2534332084893884,
+            -0.09345794392523364,
+            1.0,
+            -1.2484394506866419,
+            3.0093457943925235,
+        ];
+
+        // Round to avoud floating point precision errors
+        assert_eq!(
+            sclaed_feature_buffer
+                .buffer
+                .iter()
+                .map(|x| (x * 100.0).round() / 100.0)
+                .collect::<Vec<_>>(),
+            expected_buffer
+                .iter()
+                .map(|x| (x * 100.0).round() / 100.0)
+                .collect::<Vec<_>>(),
+        );
+
+        let expected_point: &[f64] = &[
+            -0.3333333333333333,
+            -0.24968789013732837,
+            -0.4299065420560747,
+        ];
+
+        // Round to avoud floating point precision errors
+        assert_eq!(
+            sclaed_feature_buffer
+                .point(1)
+                .unwrap()
+                .iter()
+                .map(|x| (x * 100.0).round() / 100.0)
+                .collect::<Vec<_>>(),
+            expected_point
+                .iter()
+                .map(|x| (x * 100.0).round() / 100.0)
+                .collect::<Vec<_>>(),
+        );
+    }
 }
