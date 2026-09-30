@@ -45,8 +45,8 @@ impl Server {
         let app = Router::new()
             .route("/api/searches/:uuid", get(ResultController::show_search))
             .route(
-                "/api/searches/:uuid/loop_hits",
-                get(ResultController::loop_hits),
+                "/api/searches/:uuid/score_hits",
+                get(ResultController::score_hits),
             )
             .route(
                 "/api/searches/:uuid/:ms_run",

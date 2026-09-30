@@ -74,6 +74,77 @@ struct PsmCollectionMetadata {
     scan_id: String,
     precursor: Precursor,
     experimental_mass: f64,
+    /// Absent in files written before score stats were introduced.
+    #[serde(default)]
+    score_stats: Option<ScoreStats>,
+}
+
+/// Minimum and maximum of a score column, ignoring NaN.
+///
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MinMax {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl MinMax {
+    fn from_values(values: &[f64]) -> Option<Self> {
+        values
+            .iter()
+            .copied()
+            .filter(|value| !value.is_nan())
+            .fold(None, |acc, value| match acc {
+                None => Some(Self {
+                    min: value,
+                    max: value,
+                }),
+                Some(acc) => Some(Self {
+                    min: acc.min.min(value),
+                    max: acc.max.max(value),
+                }),
+            })
+    }
+}
+
+/// Summary of the score columns, stored in the parquet footer so that filters can skip
+/// files without reading any column data. A `None` range means the column is empty or unscored.
+///
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScoreStats {
+    pub psm_count: u64,
+    pub xcorr: Option<MinMax>,
+    pub loop_score: Option<MinMax>,
+    pub msamanda: Option<MinMax>,
+}
+
+impl ScoreStats {
+    fn from_columns(columns: &PsmColumns) -> Self {
+        Self {
+            psm_count: columns.xcorr_col().len() as u64,
+            xcorr: MinMax::from_values(columns.xcorr_col()),
+            loop_score: columns.loop_score_col().and_then(MinMax::from_values),
+            msamanda: MinMax::from_values(columns.msamanda_col()),
+        }
+    }
+}
+
+/// Reads and deserializes the [`PsmCollectionMetadata`] from the parquet footer.
+///
+fn read_psm_metadata<R: ChunkReader + 'static>(
+    file_reader: &SerializedFileReader<R>,
+) -> Result<PsmCollectionMetadata, Error> {
+    let metadata_json = file_reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .ok_or(Error::MissingMetadata)?
+        .iter()
+        .find(|kv| kv.key == PSM_METADATA_KEY)
+        .ok_or(Error::MissingPsmMetadata)?
+        .value
+        .as_ref()
+        .ok_or(Error::MissingPsmMetadataValue)?;
+    Ok(serde_json::from_str(metadata_json)?)
 }
 
 /// Struct representing a peptide-spectrum match (PSM)
@@ -324,6 +395,7 @@ impl PeptideSpectrumMatchCollection {
             scan_id: self.scan_id.clone(),
             precursor: self.precursor.clone(),
             experimental_mass: self.experimental_mass,
+            score_stats: Some(ScoreStats::from_columns(&self.columns)),
         };
 
         let schema = Arc::new(parse_message_type(PSM_PARQUET_SCHEMA)?);
@@ -451,18 +523,7 @@ impl PeptideSpectrumMatchCollection {
     pub async fn read_parquet<R: ChunkReader + 'static>(reader: R) -> Result<Self, Error> {
         let file_reader = SerializedFileReader::new(reader)?;
 
-        let metadata_json = file_reader
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .ok_or(Error::MissingMetadata)?
-            .iter()
-            .find(|kv| kv.key == PSM_METADATA_KEY)
-            .ok_or(Error::MissingPsmMetadata)?
-            .value
-            .as_ref()
-            .ok_or(Error::MissingPsmMetadataValue)?;
-        let metadata: PsmCollectionMetadata = serde_json::from_str(metadata_json)?;
+        let metadata = read_psm_metadata(&file_reader)?;
 
         let row_group_reader = file_reader.get_row_group(0)?;
         let num_rows = row_group_reader.metadata().num_rows() as usize;
@@ -591,20 +652,13 @@ impl PeptideSpectrumMatchCollection {
         })
     }
 
-    /// Reads only the `loop_score` column of a PSM parquet file and returns its maximum, or
-    /// `None` if the column holds no scores. Much cheaper than [`Self::read_parquet`], since no
-    /// other column (in particular the peptides) is decoded.
-    pub fn read_max_loop_score<R: ChunkReader + 'static>(reader: R) -> Result<Option<f64>, Error> {
+    /// Reads only the parquet footer and returns the stored [`ScoreStats`], or `None` for files
+    /// written before the stats were introduced. No column data is read.
+    pub fn read_score_stats<R: ChunkReader + 'static>(
+        reader: R,
+    ) -> Result<Option<ScoreStats>, Error> {
         let file_reader = SerializedFileReader::new(reader)?;
-        let row_group_reader = file_reader.get_row_group(0)?;
-        let num_rows = row_group_reader.metadata().num_rows() as usize;
-
-        let mut values = Vec::new();
-        let mut def_levels = Vec::with_capacity(num_rows);
-        Self::typed_column_reader::<DoubleType>(row_group_reader.as_ref(), 6, "loop_score")?
-            .read_records(num_rows, Some(&mut def_levels), None, &mut values)?;
-
-        Ok(values.into_iter().reduce(f64::max))
+        Ok(read_psm_metadata(&file_reader)?.score_stats)
     }
 
     /// Returns the column reader for the `index`-th leaf column of the row group as `T`, or
@@ -884,36 +938,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_max_loop_score() {
-        let build = |with_loop_score: bool| {
-            let mut peptide_arena = PeptideArena::new();
-            peptide_arena.push("PEPTIDE");
-            peptide_arena.push("PEPTIDEK");
-            let mut psms = PeptideSpectrumMatchCollection::with_capacity(
-                "scan_3".to_string(),
-                test_precursor(500.25, 2),
-                peptide_arena,
-            );
-            if with_loop_score {
-                psms.set_loop_score_col(vec![0.3, 0.97]);
-            }
-            psms
-        };
+    async fn test_read_score_stats() {
+        let mut psms = psms_with_xcorr(&[3.0, 1.0, 2.0]);
+        let path = temp_dir().join("maccoys.tests.peptide_spectrum_match.score_stats.parquet");
 
-        for (with_loop_score, expected) in [(true, Some(0.97)), (false, None)] {
-            let path = temp_dir().join(format!(
-                "maccoys.tests.peptide_spectrum_match.max_loop_score_{with_loop_score}.parquet"
-            ));
-            build(with_loop_score)
-                .write_parquet(File::create(&path).unwrap())
-                .await
-                .unwrap();
-            let max = PeptideSpectrumMatchCollection::read_max_loop_score(
-                File::open(&path).unwrap(),
-            )
+        // Without loop score: range is `None`.
+        psms.write_parquet(File::create(&path).unwrap())
+            .await
             .unwrap();
-            std::fs::remove_file(&path).ok();
-            assert_eq!(max, expected);
-        }
+        let stats = PeptideSpectrumMatchCollection::read_score_stats(File::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.psm_count, 3);
+        assert_eq!(stats.xcorr, Some(MinMax { min: 1.0, max: 3.0 }));
+        assert_eq!(
+            stats.msamanda,
+            Some(MinMax {
+                min: 10.0,
+                max: 30.0
+            })
+        );
+        assert_eq!(stats.loop_score, None);
+
+        // With loop score.
+        psms.set_loop_score_col(vec![0.5, 0.1, 0.9]);
+        psms.write_parquet(File::create(&path).unwrap())
+            .await
+            .unwrap();
+        let stats = PeptideSpectrumMatchCollection::read_score_stats(File::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(stats.loop_score, Some(MinMax { min: 0.1, max: 0.9 }));
+    }
+
+    #[test]
+    fn test_metadata_without_score_stats_deserializes() {
+        let metadata = PsmCollectionMetadata {
+            scan_id: "scan".to_string(),
+            precursor: test_precursor(500.25, 2),
+            experimental_mass: 1.0,
+            score_stats: None,
+        };
+        let mut json: serde_json::Value = serde_json::to_value(&metadata).unwrap();
+        json.as_object_mut().unwrap().remove("score_stats");
+        let legacy: PsmCollectionMetadata = serde_json::from_value(json).unwrap();
+        assert!(legacy.score_stats.is_none());
     }
 }

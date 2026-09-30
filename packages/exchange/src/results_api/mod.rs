@@ -1,4 +1,4 @@
-pub mod loop_hits;
+pub mod score_hits;
 pub mod ms_run;
 pub mod psm_collection;
 pub mod psm_row;
@@ -7,7 +7,7 @@ pub mod spectrum;
 pub mod spectrum_peaks;
 
 //rexports
-pub use loop_hits::{LoopHit, LoopHits};
+pub use score_hits::{ScoreHit, ScoreHits, ScoreKind};
 pub use ms_run::MsRun;
 pub use psm_collection::{PsmCollection, PsmCollectionTooLarge};
 pub use psm_row::PsmRow;

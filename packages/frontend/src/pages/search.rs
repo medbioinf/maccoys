@@ -1,6 +1,6 @@
 // 3rd party imports
 use dioxus::prelude::*;
-use maccoys_exchange_entities::results_api::{LoopHits, Search as SearchEntity};
+use maccoys_exchange_entities::results_api::{ScoreHits, ScoreKind, Search as SearchEntity};
 
 // internal imports
 use crate::{
@@ -36,15 +36,17 @@ pub fn Search(search_uuid: String) -> Element {
     });
 
     let mut threshold = use_signal(|| LOOP_OUTLIER_THRESHOLD);
-    // Threshold the hit search was started with; `None` until the button is clicked.
-    let mut hits_threshold = use_signal(|| None::<f64>);
+    let mut score = use_signal(ScoreKind::default);
+    // Score and threshold the hit search was started with; `None` until the button is clicked.
+    let mut hits_query = use_signal(|| None::<(ScoreKind, f64)>);
 
     let hits_future = use_resource(move || {
-        let url = hits_threshold().map(|threshold| {
+        let url = hits_query().map(|(score, threshold)| {
             format!(
-                "{}/api/searches/{}/loop_hits?threshold={}",
+                "{}/api/searches/{}/score_hits?score={}&threshold={}",
                 maccoys_base_url(app_config),
                 search_uuid,
+                score.as_param(),
                 threshold
             )
         });
@@ -54,7 +56,7 @@ pub fn Search(search_uuid: String) -> Element {
                     reqwest::get(url)
                         .await?
                         .error_for_status()?
-                        .json::<LoopHits>()
+                        .json::<ScoreHits>()
                         .await,
                 ),
                 None => None,
@@ -65,41 +67,79 @@ pub fn Search(search_uuid: String) -> Element {
 
     rsx! {
         h2 { "Search: {search_uuid}" }
-        div { class: "mb-3",
-            label { r#for: "loop-threshold", "Find precursors with LoOP score above " }
-            input {
-                id: "loop-threshold",
-                r#type: "number",
-                min: "0",
-                max: "1",
-                step: "0.01",
-                value: "{threshold}",
-                oninput: move |evt| {
-                    if let Ok(value) = evt.value().parse::<f64>() {
-                        threshold.set(value);
-                    }
-                },
+        div { class: "row g-2 align-items-center mb-3",
+            div { class: "col-auto",
+                label { class: "col-form-label", r#for: "hit-score", "Find precursors with" }
             }
-            button {
-                class: "btn btn-primary ms-2",
-                onclick: move |_| hits_threshold.set(Some(threshold())),
-                "Find"
+            div { class: "col-auto",
+                select {
+                    id: "hit-score",
+                    class: "form-select",
+                    onchange: move |evt| {
+                        if let Some(kind) = ScoreKind::ALL
+                            .into_iter()
+                            .find(|kind| kind.as_param() == evt.value())
+                        {
+                            score.set(kind);
+                            threshold
+                                .set(
+                                    match kind {
+                                        ScoreKind::LoopScore => LOOP_OUTLIER_THRESHOLD,
+                                        _ => 0.0,
+                                    },
+                                );
+                        }
+                    },
+                    for kind in ScoreKind::ALL {
+                        option {
+                            value: kind.as_param(),
+                            selected: kind == score(),
+                            "{kind.label()}"
+                        }
+                    }
+                }
+            }
+            div { class: "col-auto",
+                label { class: "col-form-label", r#for: "hit-threshold", "above" }
+            }
+            div { class: "col-auto",
+                input {
+                    id: "hit-threshold",
+                    class: "form-control",
+                    r#type: "number",
+                    min: "0",
+                    max: if score() == ScoreKind::LoopScore { "1" },
+                    step: "0.01",
+                    value: "{threshold}",
+                    oninput: move |evt| {
+                        if let Ok(value) = evt.value().parse::<f64>() {
+                            threshold.set(value);
+                        }
+                    },
+                }
+            }
+            div { class: "col-auto",
+                button {
+                    class: "btn btn-primary",
+                    onclick: move |_| hits_query.set(Some((score(), threshold()))),
+                    "Find"
+                }
             }
         }
-        if hits_threshold().is_some() {
+        if hits_query().is_some() {
             match &*hits_future.read_unchecked() {
-                Some(Ok(Some(loop_hits))) if loop_hits.get_hits().is_empty() => rsx! {
-                    p { "No precursors with LoOP score above {loop_hits.get_threshold()}" }
+                Some(Ok(Some(score_hits))) if score_hits.get_hits().is_empty() => rsx! {
+                    p { "No precursors with {score_hits.get_score().label()} above {score_hits.get_threshold()}" }
                 },
-                Some(Ok(Some(loop_hits))) => rsx! {
+                Some(Ok(Some(score_hits))) => rsx! {
                     p {
-                        "{loop_hits.get_hits().len()} precursors with LoOP score above {loop_hits.get_threshold()}"
-                        if loop_hits.is_truncated() {
+                        "{score_hits.get_hits().len()} precursors with {score_hits.get_score().label()} above {score_hits.get_threshold()}"
+                        if score_hits.is_truncated() {
                             " (list truncated)"
                         }
                     }
                     DirectoryListing {
-                        items: loop_hits
+                        items: score_hits
                             .get_hits()
                             .iter()
                             .map(|hit| (
@@ -115,7 +155,7 @@ pub fn Search(search_uuid: String) -> Element {
                                     hit.get_ms_run_name(),
                                     hit.get_spectrum_id(),
                                     hit.get_precursor_id(),
-                                    hit.get_max_loop_score()
+                                    hit.get_max_score()
                                 ),
                             ))
                             .collect(),

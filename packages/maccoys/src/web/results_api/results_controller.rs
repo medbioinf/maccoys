@@ -14,9 +14,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use maccoys_exchange_entities::results_api::{
-    LoopHit as LoopHitResponse, LoopHits as LoopHitsResponse, MsRun as MsRunResponse,
+    ScoreHit as ScoreHitResponse, ScoreHits as ScoreHitsResponse, MsRun as MsRunResponse,
     PsmCollection as PsmCollectionResponse, PsmCollectionTooLarge, PsmRow as PsmRowResponse,
-    Search as SearchResponse, Spectrum as SpectrumResponse, SpectrumPeaks as SpectrumPeaksResponse,
+    ScoreKind, Search as SearchResponse, Spectrum as SpectrumResponse, SpectrumPeaks as SpectrumPeaksResponse,
 };
 use maccoys_exchange_entities::psm_columns::PsmView;
 use mzdata::{
@@ -53,14 +53,16 @@ struct PsmDownload {
     rows: Vec<PsmRowResponse>,
 }
 
-/// `limit` used by `loop_hits` when the client doesn't specify one.
-const DEFAULT_LOOP_HITS_LIMIT: usize = 500;
-/// LoOP score above which precursors are reported by `loop_hits` when no threshold is given.
-const DEFAULT_LOOP_HITS_THRESHOLD: f64 = 0.95;
+/// `limit` used by `score_hits` when the client doesn't specify one.
+const DEFAULT_SCORE_HITS_LIMIT: usize = 500;
+/// LoOP score above which precursors are reported by `score_hits` when no threshold is given.
+const DEFAULT_SCORE_HITS_THRESHOLD: f64 = 0.95;
 
-/// Query params for `loop_hits`, e.g. `?threshold=0.95&limit=100`.
+/// Query params for `score_hits`, e.g. `?score=xcorr&threshold=2.5&limit=100`. `score` defaults
+/// to `loop_score`; `threshold` defaults to 0.95 for it and 0 for the other scores.
 #[derive(serde::Deserialize)]
-pub struct LoopHitsQuery {
+pub struct ScoreHitsQuery {
+    score: Option<ScoreKind>,
     threshold: Option<f64>,
     limit: Option<usize>,
 }
@@ -163,22 +165,26 @@ impl ResultController {
             .into_response())
     }
 
-    /// Lists precursors of a search whose best PSM has a LoOP score above `threshold`
-    /// (default 0.95), best first. Scans every precursor parquet of the search, reading
-    /// only the `loop_score` column.
-    pub async fn loop_hits(
+    /// Lists precursors of a search whose best PSM has the selected `score` (default LoOP)
+    /// above `threshold`, best first. Scans every precursor parquet of the search, reading
+    /// only the score stats from the parquet footer.
+    pub async fn score_hits(
         State(results_dir): State<Arc<PathBuf>>,
         Path(uuid): Path<String>,
-        Query(query): Query<LoopHitsQuery>,
+        Query(query): Query<ScoreHitsQuery>,
     ) -> Result<Response, Error> {
         let search_dir = results_dir.join(&uuid);
         if !search_dir.is_dir() {
             return Err(Error::SearchNotFound);
         }
-        let threshold = query.threshold.unwrap_or(DEFAULT_LOOP_HITS_THRESHOLD);
-        let limit = query.limit.unwrap_or(DEFAULT_LOOP_HITS_LIMIT);
+        let score_kind = query.score.unwrap_or_default();
+        let threshold = query.threshold.unwrap_or(match score_kind {
+            ScoreKind::LoopScore => DEFAULT_SCORE_HITS_THRESHOLD,
+            _ => 0.0,
+        });
+        let limit = query.limit.unwrap_or(DEFAULT_SCORE_HITS_LIMIT);
 
-        let mut hits = tokio::task::spawn_blocking(move || -> Result<Vec<LoopHitResponse>, Error> {
+        let mut hits = tokio::task::spawn_blocking(move || -> Result<Vec<ScoreHitResponse>, Error> {
             let mut hits = Vec::new();
             for ms_run_entry in search_dir.read_dir()? {
                 let ms_run_entry = ms_run_entry?;
@@ -200,17 +206,28 @@ impl ResultController {
                         let Some(precursor_id) = path.file_stem() else {
                             continue;
                         };
-                        let max_loop_score = match PeptideSpectrumMatchCollection::read_max_loop_score(
+                        // Footer-only read, no column data is decoded.
+                        let stats = match PeptideSpectrumMatchCollection::read_score_stats(
                             std::fs::File::open(&path)?,
                         ) {
-                            Ok(score) => score,
+                            Ok(Some(stats)) => stats,
+                            Ok(None) => {
+                                tracing::warn!("skipping {}: no score stats", path.display());
+                                continue;
+                            }
                             Err(err) => {
                                 tracing::warn!("skipping {}: {}", path.display(), err);
                                 continue;
                             }
                         };
-                        if let Some(score) = max_loop_score.filter(|score| *score > threshold) {
-                            hits.push(LoopHitResponse::new(
+                        let range = match score_kind {
+                            ScoreKind::LoopScore => stats.loop_score,
+                            ScoreKind::Xcorr => stats.xcorr,
+                            ScoreKind::Msamanda => stats.msamanda,
+                        };
+                        let max_score = range.map(|range| range.max);
+                        if let Some(score) = max_score.filter(|score| *score > threshold) {
+                            hits.push(ScoreHitResponse::new(
                                 ms_run_name.clone(),
                                 spectrum_id.clone(),
                                 precursor_id.to_string_lossy().to_string(),
@@ -224,13 +241,13 @@ impl ResultController {
         })
         .await??;
 
-        hits.sort_by(|a, b| b.get_max_loop_score().total_cmp(&a.get_max_loop_score()));
+        hits.sort_by(|a, b| b.get_max_score().total_cmp(&a.get_max_score()));
         let truncated = hits.len() > limit;
         hits.truncate(limit);
 
         Ok((
             StatusCode::OK,
-            serde_json::to_string(&LoopHitsResponse::new(uuid, threshold, truncated, hits))?,
+            serde_json::to_string(&ScoreHitsResponse::new(uuid, score_kind, threshold, truncated, hits))?,
         )
             .into_response())
     }
