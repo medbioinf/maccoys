@@ -17,7 +17,7 @@ use parquet::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::peptide_arena::PeptideArena;
+use maccoys_exchange_entities::{peptide_arena::PeptideArena, psm_columns::PsmColumns};
 
 /// Key under which the [`PsmCollectionMetadata`] is stored in the parquet file's
 /// key-value metadata (footer), since `scan_id`/`precursor`/`experimental_mass`
@@ -146,62 +146,25 @@ impl<'a> PeptideSpectrumMatch<'a> {
 }
 
 /// Collection of peptide-spectrum matches (PSMs) for a single spectrum/precursor.
-/// Each per-PSM attribute that actually varies between peptide candidates is stored
-/// in its own column (Vec). `scan_id`, `precursor` and `experimental_mass` are
-/// identical for every PSM in the collection (one collection == one spectrum), so
-/// they're stored once instead of once per row.
-///
-/// Peptides are stored in a [`PeptideArena`] rather than as `Vec<String>`, so at up
-/// to ~1M rows this avoids one heap allocation per peptide.
-///
-/// `second_theoretical_mass_col` uses `f64::NAN` as a sentinel for "no second mass"
-/// instead of `Option<f64>`, which has no niche for `f64` and so costs 16 bytes/row
-/// instead of 8.
+/// `scan_id`, `precursor` and `experimental_mass` are identical for every PSM in the
+/// collection (one collection == one spectrum), so they're stored once instead of once
+/// per row. The per-PSM attributes live column-wise in [`PsmColumns`], which is shared
+/// with the results API and the frontend.
 ///
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PeptideSpectrumMatchCollection {
     scan_id: String,
     precursor: Precursor,
     experimental_mass: f64,
-    peptides: PeptideArena,
-    xcorr_col: Vec<f64>,
-    ions_total_col: Vec<u64>,
-    ions_matched_col: Vec<u64>,
-    theoretical_mass_col: Vec<f64>,
-    second_theoretical_mass_col: Vec<f64>,
-    loop_score_col: Option<Vec<f64>>,
-    msamanda_col: Vec<f64>,
+    columns: PsmColumns,
 }
 
 impl PartialEq for PeptideSpectrumMatchCollection {
     fn eq(&self, other: &Self) -> bool {
-        // `xcorr_col`/`theoretical_mass_col`/`second_theoretical_mass_col` are seeded
-        // with the `f64::NAN` sentinel (`with_capacity`) for "no result yet"/"no second
-        // mass", and a computed `loop_score` could in principle also be `NaN`; `NaN !=
-        // NaN` under `==`, so compare bit patterns instead everywhere an `f64` column
-        // is involved.
-        fn f64_cols_eq(a: &[f64], b: &[f64]) -> bool {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
-        }
-
         self.scan_id == other.scan_id
             && self.precursor == other.precursor
             && self.experimental_mass == other.experimental_mass
-            && self.peptides == other.peptides
-            && f64_cols_eq(&self.xcorr_col, &other.xcorr_col)
-            && self.ions_total_col == other.ions_total_col
-            && self.ions_matched_col == other.ions_matched_col
-            && f64_cols_eq(&self.theoretical_mass_col, &other.theoretical_mass_col)
-            && f64_cols_eq(
-                &self.second_theoretical_mass_col,
-                &other.second_theoretical_mass_col,
-            )
-            && f64_cols_eq(&self.msamanda_col, &other.msamanda_col)
-            && match (&self.loop_score_col, &other.loop_score_col) {
-                (Some(a), Some(b)) => f64_cols_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+            && self.columns == other.columns
     }
 }
 
@@ -225,21 +188,11 @@ impl PeptideSpectrumMatchCollection {
             scan_id,
             precursor,
             experimental_mass,
-            xcorr_col: vec![f64::NAN; peptides.len()],
-            ions_total_col: vec![0; peptides.len()],
-            ions_matched_col: vec![0; peptides.len()],
-            theoretical_mass_col: vec![f64::NAN; peptides.len()],
-            second_theoretical_mass_col: vec![f64::NAN; peptides.len()],
-            loop_score_col: None,
-            msamanda_col: vec![f64::NAN; peptides.len()],
-            peptides,
+            columns: PsmColumns::with_capacity(peptides),
         }
     }
 
-    /// Returns an iterator over this collection's peptides (O(n) total, via
-    /// [`PeptideArena::iter`]) together with mutable slices into every scoring-result
-    /// column, for callers that want to fill in scores directly by index (e.g. from a
-    /// parallel iterator).
+    /// See [`PsmColumns::peptides_and_columns_mut`].
     ///
     #[allow(clippy::type_complexity)]
     pub(crate) fn peptides_and_columns_mut(
@@ -253,103 +206,32 @@ impl PeptideSpectrumMatchCollection {
         &mut [f64],
         &mut [f64],
     ) {
-        (
-            self.peptides.iter(),
-            &mut self.xcorr_col,
-            &mut self.ions_total_col,
-            &mut self.ions_matched_col,
-            &mut self.theoretical_mass_col,
-            &mut self.second_theoretical_mass_col,
-            &mut self.msamanda_col,
-        )
+        self.columns.peptides_and_columns_mut()
     }
 
-    /// Drops every row whose `xcorr_col` entry is still the `f64::NAN` "no result yet"
-    /// sentinel (see [`Self::with_capacity`]) — i.e. every candidate this collection
-    /// preallocated a row for but that a caller filling it via
-    /// [`Self::peptides_and_columns_mut`] never actually wrote a result into, e.g.
-    /// because its score was below a threshold or scoring it errored. Keeps the
-    /// relative order of the remaining rows.
-    ///
-    /// Callers that only conditionally write a row's columns (as `run_xcorr_search`
-    /// does) must call this before returning/publishing the collection, or every
-    /// unwritten candidate ends up in the result as a bogus all-NaN/all-zero row.
-    ///
-    /// Must be called before [`Self::set_loop_score_col`]; panics (in debug builds)
-    /// if `loop_score_col` is already set, since this method doesn't filter it.
+    /// See [`PsmColumns::retain_scored`]. Callers that only conditionally write a row's
+    /// columns (as `run_xcorr_search` does) must call this before returning/publishing the
+    /// collection, or every unwritten candidate ends up in the result as a bogus
+    /// all-NaN/all-zero row.
     ///
     pub fn retain_scored(&mut self) {
-        debug_assert!(
-            self.loop_score_col.is_none(),
-            "retain_scored must be called before set_loop_score_col"
-        );
-
-        let keep: Vec<bool> = self.xcorr_col.iter().map(|x| !x.is_nan()).collect();
-        self.retain_by_keep_mask(&keep);
+        self.columns.retain_scored();
     }
 
-    /// Keeps only the `max_len` rows with the highest `xcorr`, dropping the rest, to bound
-    /// how many candidates ever reach LoOP scoring for a single spectrum (defense-in-depth
-    /// against a pathologically large search space). No-op if the collection already has
-    /// `max_len` rows or fewer.
-    ///
-    /// Ties at the cut-off `xcorr` value are all kept, so the result can be slightly larger
-    /// than `max_len`.
-    ///
-    /// Must be called before [`Self::set_loop_score_col`], like [`Self::retain_scored`].
+    /// See [`PsmColumns::truncate_to_top_by_xcorr`]. Bounds how many candidates ever reach
+    /// LoOP scoring for a single spectrum (defense-in-depth against a pathologically large
+    /// search space).
     ///
     pub fn truncate_to_top_by_xcorr(&mut self, max_len: usize) {
-        debug_assert!(
-            self.loop_score_col.is_none(),
-            "truncate_to_top_by_xcorr must be called before set_loop_score_col"
-        );
-
-        if self.len() <= max_len {
-            return;
-        }
-
-        if max_len == 0 {
-            self.retain_by_keep_mask(&vec![false; self.len()]);
-            return;
-        }
-
-        let mut sorted_xcorr = self.xcorr_col.clone();
-        sorted_xcorr.select_nth_unstable_by(max_len - 1, |a, b| b.total_cmp(a));
-        let threshold = sorted_xcorr[max_len - 1];
-
-        let keep: Vec<bool> = self.xcorr_col.iter().map(|x| *x >= threshold).collect();
-        self.retain_by_keep_mask(&keep);
-    }
-
-    /// Filters `peptides` and every plain-`Vec` column in lockstep with `keep`, keeping the
-    /// relative order of the retained rows. Shared by [`Self::retain_scored`] and
-    /// [`Self::truncate_to_top_by_xcorr`].
-    ///
-    fn retain_by_keep_mask(&mut self, keep: &[bool]) {
-        self.peptides.retain(keep);
-
-        // Filters a column `Vec` in lockstep with `keep`, using an external index
-        // counter into the mask rather than duplicating this loop 5 times.
-        fn retain_by_mask<T>(col: &mut Vec<T>, keep: &[bool]) {
-            debug_assert_eq!(keep.len(), col.len());
-            let mut keep_iter = keep.iter();
-            col.retain(|_| *keep_iter.next().unwrap());
-        }
-
-        retain_by_mask(&mut self.xcorr_col, keep);
-        retain_by_mask(&mut self.ions_total_col, keep);
-        retain_by_mask(&mut self.ions_matched_col, keep);
-        retain_by_mask(&mut self.theoretical_mass_col, keep);
-        retain_by_mask(&mut self.second_theoretical_mass_col, keep);
-        retain_by_mask(&mut self.msamanda_col, keep);
+        self.columns.truncate_to_top_by_xcorr(max_len);
     }
 
     pub fn len(&self) -> usize {
-        self.peptides.len()
+        self.columns.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.peptides.is_empty()
+        self.columns.is_empty()
     }
 
     pub fn scan_id(&self) -> &str {
@@ -364,82 +246,77 @@ impl PeptideSpectrumMatchCollection {
         self.experimental_mass
     }
 
+    /// The column-wise PSM data.
+    pub fn columns(&self) -> &PsmColumns {
+        &self.columns
+    }
+
+    /// Consumes the collection and returns the column-wise PSM data.
+    pub fn into_columns(self) -> PsmColumns {
+        self.columns
+    }
+
     /// Returns the peptide of the `idx`-th PSM in the collection.
     ///
     /// O(idx); prefer [`Self::peptides`] over calling this in a loop.
     ///
     pub fn peptide(&self, idx: usize) -> &str {
-        self.peptides.get(idx)
+        self.columns.peptide(idx)
     }
 
     /// Returns an iterator over the peptides of every PSM in the collection, in
     /// order. O(n) total, unlike calling [`Self::peptide`] in a loop.
     ///
     pub fn peptides(&self) -> impl Iterator<Item = &str> {
-        self.peptides.iter()
+        self.columns.peptides()
     }
 
     pub fn xcorr_col(&self) -> &[f64] {
-        &self.xcorr_col
+        self.columns.xcorr_col()
     }
 
     pub fn ions_total_col(&self) -> &[u64] {
-        &self.ions_total_col
+        self.columns.ions_total_col()
     }
 
     pub fn ions_matched_col(&self) -> &[u64] {
-        &self.ions_matched_col
+        self.columns.ions_matched_col()
     }
 
     pub fn theoretical_mass_col(&self) -> &[f64] {
-        &self.theoretical_mass_col
+        self.columns.theoretical_mass_col()
     }
 
     /// Returns the raw second-theoretical-mass column, using `f64::NAN` as the
     /// "no second mass" sentinel (see [`Self::second_theoretical_mass`] for the
     /// `Option<f64>` view of a single row).
     pub fn second_theoretical_mass_col(&self) -> &[f64] {
-        &self.second_theoretical_mass_col
+        self.columns.second_theoretical_mass_col()
     }
 
     /// Returns the second theoretical mass of the `idx`-th PSM, or `None` if the
     /// peptide's mass is unambiguous.
     pub fn second_theoretical_mass(&self, idx: usize) -> Option<f64> {
-        let value = self.second_theoretical_mass_col[idx];
-        if value.is_nan() {
-            None
-        } else {
-            Some(value)
-        }
+        self.columns.second_theoretical_mass(idx)
     }
 
     pub fn msamanda_col(&self) -> &[f64] {
-        &self.msamanda_col
+        self.columns.msamanda_col()
     }
 
     pub fn loop_score_col(&self) -> Option<&[f64]> {
-        self.loop_score_col.as_deref()
+        self.columns.loop_score_col()
     }
 
     pub fn set_loop_score_col(&mut self, loop_score_col: Vec<f64>) {
-        self.loop_score_col = Some(loop_score_col);
+        self.columns.set_loop_score_col(loop_score_col);
     }
 
     pub fn size(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.scan_id.capacity()
             + std::mem::size_of::<Precursor>()
-            + self.peptides.size()
-            + self.xcorr_col.capacity() * std::mem::size_of::<f64>()
-            + self.ions_total_col.capacity() * std::mem::size_of::<u64>()
-            + self.ions_matched_col.capacity() * std::mem::size_of::<u64>()
-            + self.theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
-            + self.second_theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
-            + self.msamanda_col.capacity() * std::mem::size_of::<f64>()
-            + self
-                .loop_score_col
-                .as_ref()
-                .map_or(0, |col| col.capacity() * std::mem::size_of::<f64>())
+            + self.columns.size()
     }
 
     pub async fn write_parquet<W: Write + Send>(&self, writer: W) -> Result<(), Error> {
@@ -477,14 +354,15 @@ impl PeptideSpectrumMatchCollection {
             .expect("psm_collection schema should have an `xcorr` column");
         column_writer
             .typed::<DoubleType>()
-            .write_batch(&self.xcorr_col, None, None)?;
+            .write_batch(self.columns.xcorr_col(), None, None)?;
         column_writer.close()?;
 
         let mut column_writer = row_group_writer
             .next_column()?
             .expect("psm_collection schema should have an `ions_total` column");
         let ions_total_values: Vec<i64> = self
-            .ions_total_col
+            .columns
+            .ions_total_col()
             .iter()
             .map(|value| *value as i64)
             .collect();
@@ -497,7 +375,8 @@ impl PeptideSpectrumMatchCollection {
             .next_column()?
             .expect("psm_collection schema should have an `ions_matched` column");
         let ions_matched_values: Vec<i64> = self
-            .ions_matched_col
+            .columns
+            .ions_matched_col()
             .iter()
             .map(|value| *value as i64)
             .collect();
@@ -511,7 +390,7 @@ impl PeptideSpectrumMatchCollection {
             .expect("psm_collection schema should have a `theoretical_mass` column");
         column_writer
             .typed::<DoubleType>()
-            .write_batch(&self.theoretical_mass_col, None, None)?;
+            .write_batch(self.columns.theoretical_mass_col(), None, None)?;
         column_writer.close()?;
 
         let mut column_writer = row_group_writer
@@ -519,7 +398,7 @@ impl PeptideSpectrumMatchCollection {
             .expect("psm_collection schema should have a `second_theoretical_mass` column");
         let mut second_mass_values = Vec::new();
         let mut second_mass_def_levels = Vec::with_capacity(self.len());
-        for &value in &self.second_theoretical_mass_col {
+        for &value in self.columns.second_theoretical_mass_col() {
             if value.is_nan() {
                 second_mass_def_levels.push(0i16);
             } else {
@@ -537,7 +416,7 @@ impl PeptideSpectrumMatchCollection {
         let mut column_writer = row_group_writer
             .next_column()?
             .expect("psm_collection schema should have a `loop_score` column");
-        match &self.loop_score_col {
+        match self.columns.loop_score_col() {
             Some(loop_score_col) => {
                 let def_levels = vec![1i16; loop_score_col.len()];
                 column_writer.typed::<DoubleType>().write_batch(
@@ -560,7 +439,7 @@ impl PeptideSpectrumMatchCollection {
             .expect("psm_collection schema should have a `msamanda` column");
         column_writer
             .typed::<DoubleType>()
-            .write_batch(&self.msamanda_col, None, None)?;
+            .write_batch(self.columns.msamanda_col(), None, None)?;
         column_writer.close()?;
 
         row_group_writer.close()?;
@@ -699,15 +578,33 @@ impl PeptideSpectrumMatchCollection {
             scan_id: metadata.scan_id,
             precursor: metadata.precursor,
             experimental_mass: metadata.experimental_mass,
-            peptides,
-            xcorr_col,
-            ions_total_col,
-            ions_matched_col,
-            theoretical_mass_col,
-            second_theoretical_mass_col,
-            loop_score_col,
-            msamanda_col,
+            columns: PsmColumns::from_parts(
+                peptides,
+                xcorr_col,
+                ions_total_col,
+                ions_matched_col,
+                theoretical_mass_col,
+                second_theoretical_mass_col,
+                loop_score_col,
+                msamanda_col,
+            ),
         })
+    }
+
+    /// Reads only the `loop_score` column of a PSM parquet file and returns its maximum, or
+    /// `None` if the column holds no scores. Much cheaper than [`Self::read_parquet`], since no
+    /// other column (in particular the peptides) is decoded.
+    pub fn read_max_loop_score<R: ChunkReader + 'static>(reader: R) -> Result<Option<f64>, Error> {
+        let file_reader = SerializedFileReader::new(reader)?;
+        let row_group_reader = file_reader.get_row_group(0)?;
+        let num_rows = row_group_reader.metadata().num_rows() as usize;
+
+        let mut values = Vec::new();
+        let mut def_levels = Vec::with_capacity(num_rows);
+        Self::typed_column_reader::<DoubleType>(row_group_reader.as_ref(), 6, "loop_score")?
+            .read_records(num_rows, Some(&mut def_levels), None, &mut values)?;
+
+        Ok(values.into_iter().reduce(f64::max))
     }
 
     /// Returns the column reader for the `index`-th leaf column of the row group as `T`, or
@@ -984,5 +881,39 @@ mod tests {
 
         assert_eq!(read_back.loop_score_col(), None);
         assert_eq!(psms, read_back);
+    }
+
+    #[tokio::test]
+    async fn test_read_max_loop_score() {
+        let build = |with_loop_score: bool| {
+            let mut peptide_arena = PeptideArena::new();
+            peptide_arena.push("PEPTIDE");
+            peptide_arena.push("PEPTIDEK");
+            let mut psms = PeptideSpectrumMatchCollection::with_capacity(
+                "scan_3".to_string(),
+                test_precursor(500.25, 2),
+                peptide_arena,
+            );
+            if with_loop_score {
+                psms.set_loop_score_col(vec![0.3, 0.97]);
+            }
+            psms
+        };
+
+        for (with_loop_score, expected) in [(true, Some(0.97)), (false, None)] {
+            let path = temp_dir().join(format!(
+                "maccoys.tests.peptide_spectrum_match.max_loop_score_{with_loop_score}.parquet"
+            ));
+            build(with_loop_score)
+                .write_parquet(File::create(&path).unwrap())
+                .await
+                .unwrap();
+            let max = PeptideSpectrumMatchCollection::read_max_loop_score(
+                File::open(&path).unwrap(),
+            )
+            .unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!(max, expected);
+        }
     }
 }

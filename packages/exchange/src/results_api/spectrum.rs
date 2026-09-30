@@ -4,9 +4,7 @@ pub struct Spectrum {
     search_uuid: String,
     ms_run_name: String,
     spectrum_id: String,
-    mz: Vec<f64>,
-    intensity: Vec<f64>,
-    // TODO: add list of precursor to reference PSMs per Pprecursor
+    precursors: Vec<String>,
 }
 
 impl Spectrum {
@@ -14,15 +12,13 @@ impl Spectrum {
         search_uuid: String,
         ms_run_name: String,
         spectrum_id: String,
-        mz: Vec<f64>,
-        intensity: Vec<f64>,
+        precursors: Vec<String>,
     ) -> Self {
         Self {
             search_uuid,
             ms_run_name,
             spectrum_id,
-            mz,
-            intensity,
+            precursors,
         }
     }
 
@@ -38,11 +34,7 @@ impl Spectrum {
         &self.spectrum_id
     }
 
-    pub fn get_mz(&self) -> &Vec<f64> {
-        &self.mz
-    }
-
-    pub fn get_intensity(&self) -> &Vec<f64> {
-        &self.intensity
+    pub fn get_precursors(&self) -> &Vec<String> {
+        &self.precursors
     }
 }

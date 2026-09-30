@@ -6,6 +6,7 @@ use dioxus::{
 };
 
 use crate::components::spinner::Spinner;
+use crate::store::psm_store::use_psm_store_provider;
 // internal imports
 use crate::{configuration::Configuration, routes::Routes, tracking::create_tracking_id};
 
@@ -15,6 +16,7 @@ pub fn App() -> Element {
     let config = use_resource(Configuration::new);
     use_context_provider(|| config);
     use_context_provider(create_tracking_id);
+    use_psm_store_provider();
 
     rsx! {
         Stylesheet { href: "https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" }

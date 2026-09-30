@@ -46,6 +46,23 @@ pub fn create_file_path_on_ms_run_level(uuid: &str, ms_run_name: &str, extension
         .join(format!("ms_run.{}", sanatize_string_for_path(extension)))
 }
 
+/// Directory path on spectrum level, e.g. `<uuid>/<ms_run>/<spectrum_id>/`
+///
+/// # Arguments
+/// * `uuid` - Search UUID
+/// * `ms_run_name` - MS run name
+/// * `spectrum_id` - Spectrum ID
+///
+pub fn create_dir_path_on_spectrum_level(
+    uuid: &str,
+    ms_run_name: &str,
+    spectrum_id: &str,
+) -> PathBuf {
+    PathBuf::from(uuid)
+        .join(sanatize_string_for_path(ms_run_name))
+        .join(sanatize_string_for_path(spectrum_id))
+}
+
 /// Filepath on spectrum level, e.g. `<uuid>/<ms_run>/<spectrum_id>/spectrum.<extension>`
 ///
 /// # Arguments
@@ -60,9 +77,7 @@ pub fn create_file_path_on_spectrum_level(
     spectrum_id: &str,
     extension: &str,
 ) -> PathBuf {
-    PathBuf::from(uuid)
-        .join(sanatize_string_for_path(ms_run_name))
-        .join(sanatize_string_for_path(spectrum_id))
+    create_dir_path_on_spectrum_level(uuid, ms_run_name, spectrum_id)
         .join(format!("spectrum.{}", sanatize_string_for_path(extension)))
 }
 
@@ -71,7 +86,7 @@ pub fn create_file_path_on_spectrum_level(
 /// Panics if the precursor doesn't have exactly one selected ion with a known charge - an
 /// invariant guaranteed since search-space-generation (see `PrecursorValidationError`).
 ///
-fn precursor_mz_and_charge(precursor: &Precursor) -> (f64, i32) {
+pub(crate) fn precursor_mz_and_charge(precursor: &Precursor) -> (f64, i32) {
     let ion = precursor
         .ion()
         .expect("exactly one selected ion with a charge, guaranteed since search-space-generation");
@@ -100,15 +115,12 @@ pub fn create_file_path_on_precursor_level(
     extension: &str,
 ) -> PathBuf {
     let (mz, charge) = precursor_mz_and_charge(precursor);
-    PathBuf::from(uuid)
-        .join(sanatize_string_for_path(ms_run_name))
-        .join(sanatize_string_for_path(spectrum_id))
-        .join(format!(
-            "{}_{}.{}",
-            mz,
-            charge,
-            sanatize_string_for_path(extension)
-        ))
+    create_dir_path_on_spectrum_level(uuid, ms_run_name, spectrum_id).join(format!(
+        "{}_{}.{}",
+        mz,
+        charge,
+        sanatize_string_for_path(extension)
+    ))
 }
 
 /// Creates a metric file path on precursor level, e.g. `<uuid>/<ms_run>/<spectrum_id>/metrics/<precursor_mz>_<precursor_charge>.<extension>`
@@ -128,9 +140,7 @@ pub fn create_metrics_file_path_on_precursor_level(
     extension: &str,
 ) -> PathBuf {
     let (mz, charge) = precursor_mz_and_charge(precursor);
-    PathBuf::from(uuid)
-        .join(sanatize_string_for_path(ms_run_name))
-        .join(sanatize_string_for_path(spectrum_id))
+    create_dir_path_on_spectrum_level(uuid, ms_run_name, spectrum_id)
         .join("metrics")
         .join(format!(
             "{}_{}.{}",

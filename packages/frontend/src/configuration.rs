@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use serde::Deserialize;
 
 /// Only ment fo overriding the MaCcoyS base URL at compile time for tesing purposes
-static OVERRIDE_MACPEPDB_BASE_URL: Option<&str> = option_env!("MACPEPDB_BASE_URL");
+static OVERRIDE_MACPEPDB_BASE_URL: Option<&str> = option_env!("MACCOYS_BASE_URL");
 
 /// Configuration for the frontend app
 ///
@@ -15,7 +15,7 @@ pub struct Configuration {
     /// Matomo site ID
     matomo_site_id: Option<u64>,
     // this is comming
-    // /// Controls with the de.NBI survey banner is shown
+    // /// Controls if the de.NBI survey banner is shown
     // #[serde(default)]
     // show_denbi_survey_banner: bool,
 }
@@ -100,6 +100,16 @@ impl Configuration {
     // pub fn show_denbi_survey_banner(&self) -> bool {
     //     self.show_denbi_survey_banner
     // }
+}
+
+/// Returns the MaCcoyS base URL from the app configuration resource, reading (and thereby
+/// subscribing to) it. Returns an empty string as long as the configuration is not loaded.
+pub fn maccoys_base_url(app_config: Resource<Configuration>) -> String {
+    app_config
+        .read_unchecked()
+        .as_ref()
+        .map(|config| config.get_maccoys_base_url().to_string())
+        .unwrap_or_default()
 }
 
 impl Default for Configuration {

@@ -20,7 +20,7 @@ pub struct SequenceTooLongError(pub usize);
 /// Since only per-sequence lengths are stored, not cumulative offsets, [`PeptideArena::get`]
 /// is O(idx); prefer [`PeptideArena::iter`] (O(n) total) over calling it in a loop.
 ///
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct PeptideArena {
     arena: String,
     lengths: Vec<u16>,
@@ -95,6 +95,27 @@ impl PeptideArena {
             pos += len as usize;
             &self.arena[start..pos]
         })
+    }
+
+    /// Returns the start byte offset of every sequence plus a trailing end offset
+    /// (`len() + 1` entries), so the `idx`-th sequence can be sliced in O(1) via
+    /// [`Self::get_with_offsets`]. Offsets are `u32`, which covers 4 GiB of sequence bytes.
+    ///
+    pub fn offsets(&self) -> Vec<u32> {
+        let mut offsets = Vec::with_capacity(self.lengths.len() + 1);
+        let mut pos = 0u32;
+        offsets.push(pos);
+        for &len in &self.lengths {
+            pos += len as u32;
+            offsets.push(pos);
+        }
+        offsets
+    }
+
+    /// Returns the `idx`-th sequence in O(1) using offsets computed by [`Self::offsets`].
+    ///
+    pub fn get_with_offsets(&self, offsets: &[u32], idx: usize) -> &str {
+        &self.arena[offsets[idx] as usize..offsets[idx + 1] as usize]
     }
 
     /// Heap bytes used by the arena's buffer and length index, for size accounting.

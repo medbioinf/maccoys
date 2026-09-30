@@ -10,23 +10,21 @@ Another benefit of Dioxus is also the possibility to build an Electron Desktop A
 ## Installation
 1. Clone the repositry
 2. Install rustup
-3. Install [sass](https://sass-lang.com/install/), make sure it is available in your `PATH` as `sass`
-4. Install Dioxus: `cargo install dioxus-cli`
-5. Install WASM toolchain: `rustup target add wasm32-unknown-unknown`
-6. `dx serve`
+3. Install Dioxus: `cargo install dioxus-cli`
+4. Install WASM toolchain: `rustup target add wasm32-unknown-unknown`
+5. `dx serve`
 
-Per default the application uses the configuration `frontend.config.toml`. If your want to adjust it:
-1. Make a copy of `frontend.config.toml` and adjust it
-2. Run: `env MACCOYS_CONFIG=<PATH_TO_NEW_CONFIG> dx serve`
+Per default the application uses `https://maccoys.cubimed.rub.de` as backend. If you want to use another one:
+`env MACCOYS_BASE_URL=<BASE_URL> dx serve`, e.g. `env MACCOYS_BASE_URL=http://localhost:8080 dx serve`
 
 ## Configuration
-While a WASM application has no access to any filesystem, the configuration is compiled into the binary. Therefore it needs to be selected during compiling.
+While a WASM application has no access to any filesystem, the backend base URL is compiled into the binary via the `MACCOYS_BASE_URL` environment variable. Therefore it needs to be set during compiling.
 
-## Deplyoment
-1. `dx build --release`
+Optional settings (e.g. Matomo) are read at runtime from `assets/config.toml`, served next to the application.
+
+## Deployment
+1. `env MACCOYS_BASE_URL=<BASE_URL> dx build --release`
 2. Serve the created `dist` folder with any web server, e.g. NginX
 
-
-
 ## Development
-dx serve --platform web
+`MACCOYS_BASE_URL=http://localhost:9999 dx serve -p maccoys-frontend`

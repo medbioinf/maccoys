@@ -15,6 +15,8 @@ mod layouts;
 mod pages;
 /// Routes used by the web app
 mod routes;
+/// Shared state that outlives single pages
+mod store;
 /// Matomo tracking
 mod tracking;
 

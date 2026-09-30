@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use crate::layouts::two_panes::TwoPanes;
 use crate::pages::*;
 
-#[derive(Routable, Clone)]
+#[derive(Routable, Clone, PartialEq)]
 #[rustfmt::skip]
 pub enum Routes {
     #[layout(TwoPanes)]
@@ -18,8 +18,12 @@ pub enum Routes {
                 #[nest("/:ms_run_name")]
                     #[route("")]
                     MsRun { search_uuid: String, ms_run_name: String },
-                    #[route("/:spectrum_id")]
-                    Spectrum { search_uuid: String, ms_run_name: String, spectrum_id: String },
+                    #[nest("/:spectrum_id")]
+                        #[route("")]
+                        Spectrum { search_uuid: String, ms_run_name: String, spectrum_id: String },
+                        #[route("/:precursor_id")]
+                        Precursor { search_uuid: String, ms_run_name: String, spectrum_id: String, precursor_id: String },
+                    #[end_nest]
                 #[end_nest]
             #[end_nest]    
         #[end_nest]
