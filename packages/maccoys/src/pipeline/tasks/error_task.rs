@@ -231,7 +231,7 @@ where
             }
         };
 
-        match log_file.write(message.error().as_bytes()) {
+        match writeln!(log_file, "{}", message.error()) {
             Ok(_) => {}
             Err(e) => {
                 let error_message = message.to_error_message(PipelineError::WriteLogError(e));
