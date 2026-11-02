@@ -48,12 +48,18 @@
     regexp: '<STORAGE_SERVER>'
     replace: "{{ groups['storage'][0] }}"
 
+- name: Resolve monitoring server IPv4 address
+  when: maccoys_action == "start"
+  ansible.builtin.getent:
+    database: ahostsv4
+    key: "{{ groups['monitoring'][0] }}"
+
 - name: Set queue server
   when: maccoys_action == "start"
   ansible.builtin.replace:
     path: "{{ config_file }}"
     regexp: '<QUEUE_SERVER>'
-    replace: "{{ lookup('community.general.dig', groups['monitoring'][0]) }}"
+    replace: "{{ ansible_facts.getent_ahostsv4 | first }}"
 
 - name: Set target peptide URL
   when: maccoys_action == "start"
@@ -99,7 +105,7 @@
       --terminal
       --log-file {{ log_dir }}/{{ maccoys_id }}.log
       --log-rotation  daily
-      --loki http://{{ lookup('community.general.dig', groups['monitoring'][0]) }}:3100
+      --loki http://{{ ansible_facts.getent_ahostsv4 | first }}:3100
       --prometheus 0.0.0.0:{{ prometheus_scraping_port }}
       pipeline {{ maccoys_cmd }} {{ maccoys_opts }} {{ config_file }}
 
