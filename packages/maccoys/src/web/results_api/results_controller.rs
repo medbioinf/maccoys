@@ -3,8 +3,8 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     peptide_spectrum_match::{Error as PsmError, PeptideSpectrumMatchCollection},
     pipeline::utils::{
-        create_dir_path_on_spectrum_level, get_ms_run_index_path, get_ms_run_mzml_path,
-        precursor_mz_and_charge,
+        create_dir_path_on_spectrum_level, decode_path_component, get_ms_run_index_path,
+        get_ms_run_mzml_path, precursor_mz_and_charge,
     },
 };
 use axum::{
@@ -148,7 +148,7 @@ impl ResultController {
                 match entry.file_type() {
                     Ok(file_type) => {
                         if file_type.is_dir() {
-                            Some(Ok(entry.file_name().to_string_lossy().to_string()))
+                            Some(Ok(decode_dir_name(&entry.file_name().to_string_lossy())))
                         } else {
                             None
                         }
@@ -184,62 +184,64 @@ impl ResultController {
         });
         let limit = query.limit.unwrap_or(DEFAULT_SCORE_HITS_LIMIT);
 
-        let mut hits = tokio::task::spawn_blocking(move || -> Result<Vec<ScoreHitResponse>, Error> {
-            let mut hits = Vec::new();
-            for ms_run_entry in search_dir.read_dir()? {
-                let ms_run_entry = ms_run_entry?;
-                if !ms_run_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let ms_run_name = ms_run_entry.file_name().to_string_lossy().to_string();
-                for spectrum_entry in ms_run_entry.path().read_dir()? {
-                    let spectrum_entry = spectrum_entry?;
-                    if !spectrum_entry.file_type()?.is_dir() {
+        let mut hits =
+            tokio::task::spawn_blocking(move || -> Result<Vec<ScoreHitResponse>, Error> {
+                let mut hits = Vec::new();
+                for ms_run_entry in search_dir.read_dir()? {
+                    let ms_run_entry = ms_run_entry?;
+                    if !ms_run_entry.file_type()?.is_dir() {
                         continue;
                     }
-                    let spectrum_id = spectrum_entry.file_name().to_string_lossy().to_string();
-                    for precursor_entry in spectrum_entry.path().read_dir()? {
-                        let path = precursor_entry?.path();
-                        if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
+                    let ms_run_name = decode_dir_name(&ms_run_entry.file_name().to_string_lossy());
+                    for spectrum_entry in ms_run_entry.path().read_dir()? {
+                        let spectrum_entry = spectrum_entry?;
+                        if !spectrum_entry.file_type()?.is_dir() {
                             continue;
                         }
-                        let Some(precursor_id) = path.file_stem() else {
-                            continue;
-                        };
-                        // Footer-only read, no column data is decoded.
-                        let stats = match PeptideSpectrumMatchCollection::read_score_stats(
-                            std::fs::File::open(&path)?,
-                        ) {
-                            Ok(Some(stats)) => stats,
-                            Ok(None) => {
-                                tracing::warn!("skipping {}: no score stats", path.display());
+                        let spectrum_id =
+                            decode_dir_name(&spectrum_entry.file_name().to_string_lossy());
+                        for precursor_entry in spectrum_entry.path().read_dir()? {
+                            let path = precursor_entry?.path();
+                            if path.extension().and_then(|ext| ext.to_str()) != Some("parquet") {
                                 continue;
                             }
-                            Err(err) => {
-                                tracing::warn!("skipping {}: {}", path.display(), err);
+                            let Some(precursor_id) = path.file_stem() else {
                                 continue;
+                            };
+                            // Footer-only read, no column data is decoded.
+                            let stats = match PeptideSpectrumMatchCollection::read_score_stats(
+                                std::fs::File::open(&path)?,
+                            ) {
+                                Ok(Some(stats)) => stats,
+                                Ok(None) => {
+                                    tracing::warn!("skipping {}: no score stats", path.display());
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::warn!("skipping {}: {}", path.display(), err);
+                                    continue;
+                                }
+                            };
+                            let range = match score_kind {
+                                ScoreKind::LoopScore => stats.loop_score,
+                                ScoreKind::Xcorr => stats.xcorr,
+                                ScoreKind::Msamanda => stats.msamanda,
+                            };
+                            let max_score = range.map(|range| range.max);
+                            if let Some(score) = max_score.filter(|score| *score > threshold) {
+                                hits.push(ScoreHitResponse::new(
+                                    ms_run_name.clone(),
+                                    spectrum_id.clone(),
+                                    precursor_id.to_string_lossy().to_string(),
+                                    score,
+                                ));
                             }
-                        };
-                        let range = match score_kind {
-                            ScoreKind::LoopScore => stats.loop_score,
-                            ScoreKind::Xcorr => stats.xcorr,
-                            ScoreKind::Msamanda => stats.msamanda,
-                        };
-                        let max_score = range.map(|range| range.max);
-                        if let Some(score) = max_score.filter(|score| *score > threshold) {
-                            hits.push(ScoreHitResponse::new(
-                                ms_run_name.clone(),
-                                spectrum_id.clone(),
-                                precursor_id.to_string_lossy().to_string(),
-                                score,
-                            ));
                         }
                     }
                 }
-            }
-            Ok(hits)
-        })
-        .await??;
+                Ok(hits)
+            })
+            .await??;
 
         hits.sort_by(|a, b| b.get_max_score().total_cmp(&a.get_max_score()));
         let truncated = hits.len() > limit;
@@ -578,4 +580,10 @@ mod tests {
         assert!(!peaks.get_mz().is_empty());
         assert_eq!(peaks.get_mz().len(), peaks.get_intensity().len());
     }
+}
+
+/// Decodes a result directory name back to the original ms-run name / spectrum ID, falling back
+/// to the raw directory name if it is not a valid encoding.
+fn decode_dir_name(dir_name: &str) -> String {
+    decode_path_component(dir_name).unwrap_or_else(|_| dir_name.to_string())
 }

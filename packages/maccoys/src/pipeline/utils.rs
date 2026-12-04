@@ -1,26 +1,41 @@
 use std::path::PathBuf;
 
-use fancy_regex::Regex;
-use lazy_static::lazy_static;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use mzdata::spectrum::{IonProperties, Precursor, PrecursorSelection};
 
-lazy_static! {
-    /// Regex for finding illegal path characters:
-    /// * Resereved ext4 character and whitespaces
-    ///
-    static ref ILLEGAL_PATH_CHARACTER_REGEX: Regex = fancy_regex::Regex::new(r"[\s\/\u0000]+").unwrap();
-}
+/// Characters that are kept verbatim in a path component, everything else (including all
+/// non-ASCII bytes) is percent-encoded. Keeps names like `scan=42` readable on disk.
+const PATH_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'=');
 
-/// Sanitizes the given string by replacing all illegal path characters with `_`.
+/// Encodes the given string so it can be used as a single path component. The encoding is
+/// reversible (see [`decode_path_component`]) and never yields `/`, NUL, whitespace or a
+/// leading `.` (so `.` and `..` cannot traverse or hide entries).
 ///
 /// # Arguments
 /// * `some_str` - string
 ///
-pub fn sanatize_string_for_path(some_str: &str) -> String {
-    ILLEGAL_PATH_CHARACTER_REGEX
-        .replace_all(some_str.trim(), "_")
-        .to_string()
+pub fn encode_path_component(some_str: &str) -> String {
+    let encoded = utf8_percent_encode(some_str, PATH_COMPONENT_SET).to_string();
+    match encoded.strip_prefix('.') {
+        Some(rest) => format!("%2E{rest}"),
+        None => encoded,
+    }
+}
+
+/// Decodes a path component created by [`encode_path_component`].
+///
+/// # Arguments
+/// * `component` - encoded path component
+///
+pub fn decode_path_component(component: &str) -> Result<String, std::str::Utf8Error> {
+    percent_decode_str(component)
+        .decode_utf8()
+        .map(|decoded| decoded.into_owned())
 }
 
 /// Filepath on search level, e.g. `<uuid>/search.<extension>`
@@ -30,7 +45,7 @@ pub fn sanatize_string_for_path(some_str: &str) -> String {
 /// * `extension` - File extension
 ///
 pub fn create_file_path_on_search_level(uuid: &str, extension: &str) -> PathBuf {
-    PathBuf::from(uuid).join(format!("search.{}", sanatize_string_for_path(extension)))
+    PathBuf::from(uuid).join(format!("search.{}", encode_path_component(extension)))
 }
 
 /// Filepath on Ms run level, e.g. `<uuid>/<ms_run>/ms_run.<extension>`
@@ -42,8 +57,8 @@ pub fn create_file_path_on_search_level(uuid: &str, extension: &str) -> PathBuf 
 ///
 pub fn create_file_path_on_ms_run_level(uuid: &str, ms_run_name: &str, extension: &str) -> PathBuf {
     PathBuf::from(uuid)
-        .join(sanatize_string_for_path(ms_run_name))
-        .join(format!("ms_run.{}", sanatize_string_for_path(extension)))
+        .join(encode_path_component(ms_run_name))
+        .join(format!("ms_run.{}", encode_path_component(extension)))
 }
 
 /// Directory path on spectrum level, e.g. `<uuid>/<ms_run>/<spectrum_id>/`
@@ -59,8 +74,8 @@ pub fn create_dir_path_on_spectrum_level(
     spectrum_id: &str,
 ) -> PathBuf {
     PathBuf::from(uuid)
-        .join(sanatize_string_for_path(ms_run_name))
-        .join(sanatize_string_for_path(spectrum_id))
+        .join(encode_path_component(ms_run_name))
+        .join(encode_path_component(spectrum_id))
 }
 
 /// Filepath on spectrum level, e.g. `<uuid>/<ms_run>/<spectrum_id>/spectrum.<extension>`
@@ -78,7 +93,7 @@ pub fn create_file_path_on_spectrum_level(
     extension: &str,
 ) -> PathBuf {
     create_dir_path_on_spectrum_level(uuid, ms_run_name, spectrum_id)
-        .join(format!("spectrum.{}", sanatize_string_for_path(extension)))
+        .join(format!("spectrum.{}", encode_path_component(extension)))
 }
 
 /// Returns the (m/z, charge) of `precursor`'s single selected ion.
@@ -119,7 +134,7 @@ pub fn create_file_path_on_precursor_level(
         "{}_{}.{}",
         mz,
         charge,
-        sanatize_string_for_path(extension)
+        encode_path_component(extension)
     ))
 }
 
@@ -146,7 +161,7 @@ pub fn create_metrics_file_path_on_precursor_level(
             "{}_{}.{}",
             mz,
             charge,
-            sanatize_string_for_path(extension)
+            encode_path_component(extension)
         ))
 }
 
@@ -163,11 +178,35 @@ mod tests {
     use super::*;
 
     #[test]
-    pub fn test_sanatize_string_for_path() {
-        let input = "this../..is.a\u{0000}filename to\tsanatize\n";
-        let expected = "this_is_a_filename_to_sanatize";
+    pub fn test_encode_path_component_round_trip() {
+        for input in [
+            "controllerType=0 controllerNumber=1 scan=42",
+            "this../..is.a\u{0000}filename to\tsanatize\n",
+            "100% a/b\\c",
+            "Ünïcödé_run.mzML",
+            ".",
+            "..",
+            ".hidden",
+            "",
+        ] {
+            let encoded = encode_path_component(input);
+            assert!(!encoded.contains(['/', '\\', '\0', ' ']), "{encoded}");
+            assert!(!encoded.starts_with('.'), "{encoded}");
+            assert_eq!(decode_path_component(&encoded).unwrap(), input);
+        }
+    }
 
-        let result = sanatize_string_for_path(input);
-        assert_eq!(result, expected);
+    #[test]
+    pub fn test_encode_path_component_is_readable() {
+        assert_eq!(
+            encode_path_component("controllerType=0 controllerNumber=1 scan=42"),
+            "controllerType=0%20controllerNumber=1%20scan=42"
+        );
+    }
+
+    #[test]
+    pub fn test_encode_path_component_no_collisions() {
+        assert_ne!(encode_path_component("a b"), encode_path_component("a_b"));
+        assert_ne!(encode_path_component("a b"), encode_path_component("a  b"));
     }
 }

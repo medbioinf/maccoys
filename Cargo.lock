@@ -3830,6 +3830,7 @@ dependencies = [
  "parking_lot",
  "parquet",
  "pastey",
+ "percent-encoding",
  "postcard",
  "rand 0.8.8",
  "rayon",

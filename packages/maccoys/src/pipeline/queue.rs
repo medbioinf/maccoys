@@ -23,7 +23,7 @@ use crate::pipeline::{
     },
     messages::compressed_binary_message::CompressedBinaryMessage,
     queue_server::{IsQueueRouteable, QueueController},
-    utils::sanatize_string_for_path,
+    utils::encode_path_component,
 };
 
 /// Trait defining the methods for a pipeline queue
@@ -164,7 +164,7 @@ where
     ///
     fn new_storage_key(&self, message_id: &str) -> String {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let sanitized = sanatize_string_for_path(message_id);
+        let sanitized = encode_path_component(message_id);
         let safe_id = if sanitized.len() > MAX_STORAGE_KEY_ID_LEN {
             let mut cursor = Cursor::new(sanitized.as_bytes());
             format!(
