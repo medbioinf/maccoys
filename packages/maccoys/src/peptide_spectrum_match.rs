@@ -39,6 +39,7 @@ const PSM_PARQUET_SCHEMA: &str = "
         OPTIONAL DOUBLE second_theoretical_mass;
         OPTIONAL DOUBLE loop_score;
         REQUIRED DOUBLE msamanda;
+        REQUIRED INT64 msamanda_ions_matched;
     }
 ";
 
@@ -276,6 +277,7 @@ impl PeptideSpectrumMatchCollection {
         &mut [f64],
         &mut [f64],
         &mut [f64],
+        &mut [u64],
     ) {
         self.columns.peptides_and_columns_mut()
     }
@@ -287,6 +289,13 @@ impl PeptideSpectrumMatchCollection {
     ///
     pub fn retain_scored(&mut self) {
         self.columns.retain_scored();
+    }
+
+    /// See [`PsmColumns::retain_with_matched_ions`]. Must be called before
+    /// [`Self::set_loop_score_col`].
+    ///
+    pub fn retain_with_matched_ions(&mut self) {
+        self.columns.retain_with_matched_ions();
     }
 
     /// See [`PsmColumns::truncate_to_top_by_xcorr`]. Bounds how many candidates ever reach
@@ -375,6 +384,10 @@ impl PeptideSpectrumMatchCollection {
         self.columns.msamanda_col()
     }
 
+    pub fn msamanda_ions_matched_col(&self) -> &[u64] {
+        self.columns.msamanda_ions_matched_col()
+    }
+
     pub fn loop_score_col(&self) -> Option<&[f64]> {
         self.columns.loop_score_col()
     }
@@ -460,9 +473,11 @@ impl PeptideSpectrumMatchCollection {
         let mut column_writer = row_group_writer
             .next_column()?
             .expect("psm_collection schema should have a `theoretical_mass` column");
-        column_writer
-            .typed::<DoubleType>()
-            .write_batch(self.columns.theoretical_mass_col(), None, None)?;
+        column_writer.typed::<DoubleType>().write_batch(
+            self.columns.theoretical_mass_col(),
+            None,
+            None,
+        )?;
         column_writer.close()?;
 
         let mut column_writer = row_group_writer
@@ -512,6 +527,22 @@ impl PeptideSpectrumMatchCollection {
         column_writer
             .typed::<DoubleType>()
             .write_batch(self.columns.msamanda_col(), None, None)?;
+        column_writer.close()?;
+
+        let mut column_writer = row_group_writer
+            .next_column()?
+            .expect("psm_collection schema should have a `msamanda_ions_matched` column");
+        let msamanda_ions_matched_values: Vec<i64> = self
+            .columns
+            .msamanda_ions_matched_col()
+            .iter()
+            .map(|value| *value as i64)
+            .collect();
+        column_writer.typed::<Int64Type>().write_batch(
+            &msamanda_ions_matched_values,
+            None,
+            None,
+        )?;
         column_writer.close()?;
 
         row_group_writer.close()?;
@@ -635,6 +666,14 @@ impl PeptideSpectrumMatchCollection {
             &mut msamanda_col,
         )?;
 
+        let mut msamanda_ions_matched_raw = Vec::with_capacity(num_rows);
+        Self::typed_column_reader::<Int64Type>(row_group_reader, 8, "msamanda_ions_matched")?
+            .read_records(num_rows, None, None, &mut msamanda_ions_matched_raw)?;
+        let msamanda_ions_matched_col: Vec<u64> = msamanda_ions_matched_raw
+            .into_iter()
+            .map(|value| value as u64)
+            .collect();
+
         Ok(Self {
             scan_id: metadata.scan_id,
             precursor: metadata.precursor,
@@ -648,6 +687,7 @@ impl PeptideSpectrumMatchCollection {
                 second_theoretical_mass_col,
                 loop_score_col,
                 msamanda_col,
+                msamanda_ions_matched_col,
             ),
         })
     }
@@ -729,12 +769,14 @@ mod tests {
             theoretical_mass_col,
             second_theoretical_mass_col,
             msamanda_col,
+            msamanda_ions_matched_col,
         ) = psms.peptides_and_columns_mut();
         xcorr_col[idx] = scoring_result.score;
         ions_total_col[idx] = scoring_result.ions_total as u64;
         ions_matched_col[idx] = scoring_result.ions_matched as u64;
         theoretical_mass_col[idx] = scoring_result.min_theoretical_mass;
         msamanda_col[idx] = msamanda_score;
+        msamanda_ions_matched_col[idx] = (scoring_result.ions_matched as u64).saturating_sub(1);
         second_theoretical_mass_col[idx] =
             if scoring_result.min_theoretical_mass == scoring_result.max_theoretical_mass {
                 f64::NAN
@@ -779,6 +821,7 @@ mod tests {
         assert_eq!(psms.ions_matched_col(), &[7, 4]);
         assert_eq!(psms.theoretical_mass_col(), &[999.5, 800.0]);
         assert_eq!(psms.msamanda_col(), &[12.3, 25.0]);
+        assert_eq!(psms.msamanda_ions_matched_col(), &[6, 3]);
         // Row 0 was ambiguous-mass, row 1 (originally index 2) was unambiguous —
         // confirms `second_theoretical_mass_col` stayed aligned after filtering.
         assert_eq!(psms.second_theoretical_mass(0), Some(999.9));
@@ -984,5 +1027,234 @@ mod tests {
         json.as_object_mut().unwrap().remove("score_stats");
         let legacy: PsmCollectionMetadata = serde_json::from_value(json).unwrap();
         assert!(legacy.score_stats.is_none());
+    }
+
+    /// TEMPORARY: rebuilds a PSM parquet written before the `msamanda_ions_matched` column existed.
+    /// Re-scores the stored peptides against the original spectrum (MS Amanda ions matched), applies
+    /// the absolute mass error and recomputes the LoOP score. Writes `<name>.fixed.parquet`.
+    /// Run with `cargo test -p maccoys tmp_fix_old_parquet -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn tmp_fix_old_parquet() {
+        use mzdata::{
+            io::{MZFileReader, SpectrumSource},
+            spectrum::SpectrumLike,
+            MZReader,
+        };
+        use mzscoring::{
+            msamanda::score::FinalizedConfiguration as FinalizedMsAmandaConfiguration,
+            xcorr::configuration::FinalizedConfiguration as FinalizedXcorrConfiguration,
+        };
+        use parquet::file::reader::FileReader;
+
+        use crate::{
+            pipeline::{
+                configuration::SearchParameters,
+                tasks::identification_task::{run_identification, run_loop_score},
+            },
+            search_space::search_space_generator::{InMemorySearchSpace, IsSearchSpace},
+        };
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let old_path = root.join("495.893396431067_3.parquet");
+        let fixed_path = root.join("495.893396431067_3.fixed.parquet");
+        let mzml_path = root.join("LFQ_Orbitrap_DDA_Condition_A_Sample_Alpha_01.mzML");
+        let scan_id = "controllerType=0 controllerNumber=1 scan=8825";
+        let search_params: SearchParameters =
+            toml::from_str(&std::fs::read_to_string(root.join("search_params.toml")).unwrap())
+                .unwrap();
+
+        // Read the old file: footer metadata + peptide, xcorr and msamanda columns (indices of the old schema)
+        let file_reader = SerializedFileReader::new(File::open(&old_path).unwrap()).unwrap();
+        let metadata = read_psm_metadata(&file_reader).unwrap();
+        assert_eq!(metadata.scan_id, scan_id);
+        let row_group = file_reader.get_row_group(0).unwrap();
+        let num_rows = row_group.metadata().num_rows() as usize;
+        let mut peptide_values = Vec::with_capacity(num_rows);
+        PeptideSpectrumMatchCollection::typed_column_reader::<ByteArrayType>(
+            row_group.as_ref(),
+            0,
+            "peptide",
+        )
+        .unwrap()
+        .read_records(num_rows, None, None, &mut peptide_values)
+        .unwrap();
+        let mut old_xcorr = Vec::with_capacity(num_rows);
+        PeptideSpectrumMatchCollection::typed_column_reader::<DoubleType>(
+            row_group.as_ref(),
+            1,
+            "xcorr",
+        )
+        .unwrap()
+        .read_records(num_rows, None, None, &mut old_xcorr)
+        .unwrap();
+        let mut old_msamanda = Vec::with_capacity(num_rows);
+        PeptideSpectrumMatchCollection::typed_column_reader::<DoubleType>(
+            row_group.as_ref(),
+            7,
+            "msamanda",
+        )
+        .unwrap()
+        .read_records(num_rows, None, None, &mut old_msamanda)
+        .unwrap();
+
+        let mut search_space = InMemorySearchSpace::new();
+        for value in &peptide_values {
+            search_space
+                .add_target(value.as_utf8().unwrap().to_string())
+                .await
+                .unwrap();
+        }
+
+        // Spectrum with the precursor (incl. charge) stored in the old file
+        let mut reader = MZReader::open_path(&mzml_path).unwrap();
+        let mut spectrum = reader.get_spectrum_by_id(scan_id).unwrap();
+        while spectrum.precursor_count() > 0 {
+            spectrum.remove_precursor(0);
+        }
+        spectrum.add_precursor(metadata.precursor.clone());
+
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut psms = crate::pipeline::tasks::identification_task::run_identification(
+            &FinalizedXcorrConfiguration::from(search_params.xcorr.clone()),
+            &FinalizedMsAmandaConfiguration::from(search_params.msamanda.clone()),
+            scan_id,
+            &spectrum,
+            &metadata.precursor,
+            search_space,
+            None,
+            &thread_pool,
+        )
+        .unwrap();
+        let _ = run_identification; // imported for clarity only
+
+        // Sanity check: the re-score must reproduce the stored scores
+        assert_eq!(psms.len(), num_rows);
+        let max_xcorr_diff = psms
+            .xcorr_col()
+            .iter()
+            .zip(&old_xcorr)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let max_msamanda_diff = psms
+            .msamanda_col()
+            .iter()
+            .zip(&old_msamanda)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        println!("max |xcorr diff| = {max_xcorr_diff}, max |msamanda diff| = {max_msamanda_diff}");
+
+        run_loop_score(
+            &mut psms,
+            crate::pipeline::configuration::DEFAULT_SCORING_NEIGHBORS,
+            0.5,
+            &thread_pool,
+            None,
+        )
+        .unwrap();
+
+        psms.write_parquet(File::create(&fixed_path).unwrap())
+            .await
+            .unwrap();
+        println!("wrote {}", fixed_path.display());
+
+        for (suffix, drop_only_if_both_zero) in
+            [("zero-filtered", true), ("single-zero-filtered", false)]
+        {
+            // Filtered variants, then recompute LoOP on the remaining PSMs only:
+            // * zero-filtered: drop PSMs where xcorr AND MS Amanda matched no ion
+            // * single-zero-filtered: drop PSMs where xcorr OR MS Amanda matched no ion
+            let zero_filtered_path = root.join(format!("495.893396431067_3.{suffix}.parquet"));
+            let keep: Vec<usize> = (0..psms.len())
+                .filter(|&i| {
+                    let xcorr_matched = psms.ions_matched_col()[i] != 0;
+                    let msamanda_matched = psms.msamanda_ions_matched_col()[i] != 0;
+                    if drop_only_if_both_zero {
+                        xcorr_matched || msamanda_matched
+                    } else {
+                        xcorr_matched && msamanda_matched
+                    }
+                })
+                .collect();
+            let mut kept_peptides = PeptideArena::new();
+            let all_peptides: Vec<&str> = psms.peptides().collect();
+            for &i in &keep {
+                kept_peptides.push(all_peptides[i]);
+            }
+            let mut filtered = PeptideSpectrumMatchCollection::with_capacity(
+                scan_id.to_string(),
+                metadata.precursor.clone(),
+                kept_peptides,
+            );
+            {
+                let xcorr = psms.xcorr_col().to_vec();
+                let total = psms.ions_total_col().to_vec();
+                let matched = psms.ions_matched_col().to_vec();
+                let mass = psms.theoretical_mass_col().to_vec();
+                let second_mass: Vec<f64> = psms.columns.second_theoretical_mass_col().to_vec();
+                let msamanda = psms.msamanda_col().to_vec();
+                let msamanda_matched = psms.msamanda_ions_matched_col().to_vec();
+                let (
+                    _,
+                    f_xcorr,
+                    f_total,
+                    f_matched,
+                    f_mass,
+                    f_second_mass,
+                    f_msamanda,
+                    f_msamanda_matched,
+                ) = filtered.peptides_and_columns_mut();
+                for (j, &i) in keep.iter().enumerate() {
+                    f_xcorr[j] = xcorr[i];
+                    f_total[j] = total[i];
+                    f_matched[j] = matched[i];
+                    f_mass[j] = mass[i];
+                    f_second_mass[j] = second_mass[i];
+                    f_msamanda[j] = msamanda[i];
+                    f_msamanda_matched[j] = msamanda_matched[i];
+                }
+            }
+            println!("{suffix}: {} -> {} PSMs", psms.len(), filtered.len());
+            run_loop_score(
+                &mut filtered,
+                crate::pipeline::configuration::DEFAULT_SCORING_NEIGHBORS,
+                0.5,
+                &thread_pool,
+                None,
+            )
+            .unwrap();
+            filtered
+                .write_parquet(File::create(&zero_filtered_path).unwrap())
+                .await
+                .unwrap();
+            println!("wrote {}", zero_filtered_path.display());
+            for (idx, peptide) in filtered.peptides().enumerate() {
+                if peptide.contains("YHTVNGHNCEVR") || peptide.contains("YCASVGINVGIDA") {
+                    println!(
+                        "[{suffix}] {peptide}: xcorr {:.4} loop {:.4}",
+                        filtered.xcorr_col()[idx],
+                        filtered.loop_score_col().unwrap()[idx],
+                    );
+                }
+            }
+
+            for (idx, peptide) in psms.peptides().enumerate() {
+                if peptide.contains("YHTVNGHNCEVR") || peptide.contains("YCASVGINVGIDA") {
+                    println!(
+                        "{peptide}: xcorr {:.4} msamanda {:.4} ions {}/{} msamanda ions {} mass_err {:.6} loop {:.4}",
+                        psms.xcorr_col()[idx],
+                        psms.msamanda_col()[idx],
+                        psms.ions_matched_col()[idx],
+                        psms.ions_total_col()[idx],
+                        psms.msamanda_ions_matched_col()[idx],
+                        psms.theoretical_mass_col()[idx] - psms.experimental_mass(),
+                        psms.loop_score_col().unwrap()[idx],
+                    );
+                }
+            }
+        }
     }
 }

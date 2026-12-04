@@ -72,16 +72,21 @@ pub const MASS_ERROR_COL_NAME: &str = "mass_error";
 ///
 pub const MSAMANDA_COL_NAME: &str = "msamanda";
 
+/// Name for the ions matched ratio column based on the MS Amanda ions matched
+///
+pub const MSAMANDA_IONS_MATCHED_RATIO_COL_NAME: &str = "msamanda_ions_matched_ratio";
+
 /// Features to use for the scoring
 ///
 /// In the past, this array was to select the feature columns from a dataframe.
 /// Know it just exists to keep track of the number of features.
 ///
-pub const FEATURES: [&str; 4] = [
+pub const FEATURES: [&str; 5] = [
     XCORR_COL_NAME,
     IONS_MATCHED_RATIO_COL_NAME,
     MASS_ERROR_COL_NAME,
     MSAMANDA_COL_NAME,
+    MSAMANDA_IONS_MATCHED_RATIO_COL_NAME,
 ];
 
 const LOOP_FIXED_BYTES_PER_PSM: usize =
@@ -526,6 +531,7 @@ pub fn run_identification(
         theoretical_mass_col,
         second_theoretical_mass_col,
         msamanda_col,
+        msamanda_ions_matched_col,
     ) = psm_collection.peptides_and_columns_mut();
 
     // Materialized once
@@ -541,6 +547,7 @@ pub fn run_identification(
             theoretical_mass_col,
             second_theoretical_mass_col,
             msamanda_col,
+            msamanda_ions_matched_col,
         )
             .into_par_iter()
             .for_each(
@@ -552,6 +559,7 @@ pub fn run_identification(
                     theoretical_mass,
                     second_theoretical_mass,
                     msamanda,
+                    msamanda_ions_matched,
                 )| {
                     match xcorrer.xcorr_peptide(peptide, None) {
                         Ok(scoring_result) if scoring_result.score >= score_threshold => {
@@ -568,7 +576,10 @@ pub fn run_identification(
                             };
 
                             match msamandaer.score_peptide(peptide, None) {
-                                Ok(msamanda_result) => *msamanda = msamanda_result.score,
+                                Ok(msamanda_result) => {
+                                    *msamanda = msamanda_result.score;
+                                    *msamanda_ions_matched = msamanda_result.ions_matched as u64;
+                                }
                                 Err(e) => {
                                     errors
                                         .lock()
@@ -595,6 +606,9 @@ pub fn run_identification(
 
     if errors.is_empty() {
         psm_collection.retain_scored();
+        // PSMs without any matched ion (xcorr or MS Amanda) carry no evidence and would only
+        // blow up the LoOP neighbourhood, so they are dropped before the LoOP scoring.
+        psm_collection.retain_with_matched_ions();
         Ok(psm_collection)
     } else {
         error!("Errors occurred during XCorr search:");
@@ -668,13 +682,20 @@ pub fn run_loop_score(
                 .zip(psms.ions_total_col())
                 .map(|(matched, total)| *matched as f64 / *total as f64)
                 .collect::<Vec<_>>(),
-            // mass_error
+            // mass_error (absolute, the sign carries no information about the match quality)
             &psms
                 .theoretical_mass_col()
                 .par_iter()
-                .map(|theoretical_mass| theoretical_mass - psms.experimental_mass())
+                .map(|theoretical_mass| (theoretical_mass - psms.experimental_mass()).abs())
                 .collect::<Vec<_>>(),
             psms.msamanda_col(),
+            // MS Amanda ions matched ratio (ions total is identical to the xcorr one)
+            &psms
+                .msamanda_ions_matched_col()
+                .par_iter()
+                .zip(psms.ions_total_col())
+                .map(|(matched, total)| *matched as f64 / *total as f64)
+                .collect::<Vec<_>>(),
         ])
     })?;
 

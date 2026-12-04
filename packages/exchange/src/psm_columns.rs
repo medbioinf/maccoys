@@ -23,6 +23,7 @@ pub struct PsmColumns {
     second_theoretical_mass_col: Vec<f64>,
     loop_score_col: Option<Vec<f64>>,
     msamanda_col: Vec<f64>,
+    msamanda_ions_matched_col: Vec<u64>,
 }
 
 impl PartialEq for PsmColumns {
@@ -40,6 +41,7 @@ impl PartialEq for PsmColumns {
             && f64_cols_eq(&self.xcorr_col, &other.xcorr_col)
             && self.ions_total_col == other.ions_total_col
             && self.ions_matched_col == other.ions_matched_col
+            && self.msamanda_ions_matched_col == other.msamanda_ions_matched_col
             && f64_cols_eq(&self.theoretical_mass_col, &other.theoretical_mass_col)
             && f64_cols_eq(
                 &self.second_theoretical_mass_col,
@@ -66,6 +68,7 @@ impl PsmColumns {
             second_theoretical_mass_col: vec![f64::NAN; peptides.len()],
             loop_score_col: None,
             msamanda_col: vec![f64::NAN; peptides.len()],
+            msamanda_ions_matched_col: vec![0; peptides.len()],
             peptides,
         }
     }
@@ -83,6 +86,7 @@ impl PsmColumns {
         second_theoretical_mass_col: Vec<f64>,
         loop_score_col: Option<Vec<f64>>,
         msamanda_col: Vec<f64>,
+        msamanda_ions_matched_col: Vec<u64>,
     ) -> Self {
         Self {
             peptides,
@@ -93,6 +97,7 @@ impl PsmColumns {
             second_theoretical_mass_col,
             loop_score_col,
             msamanda_col,
+            msamanda_ions_matched_col,
         }
     }
 
@@ -111,6 +116,7 @@ impl PsmColumns {
         &mut [f64],
         &mut [f64],
         &mut [f64],
+        &mut [u64],
     ) {
         (
             self.peptides.iter(),
@@ -120,6 +126,7 @@ impl PsmColumns {
             &mut self.theoretical_mass_col,
             &mut self.second_theoretical_mass_col,
             &mut self.msamanda_col,
+            &mut self.msamanda_ions_matched_col,
         )
     }
 
@@ -137,6 +144,27 @@ impl PsmColumns {
         );
 
         let keep: Vec<bool> = self.xcorr_col.iter().map(|x| !x.is_nan()).collect();
+        self.retain_by_keep_mask(&keep);
+    }
+
+    /// Drops every row for which xcorr or MS Amanda matched no theoretical ion (either
+    /// `ions_matched_col` or `msamanda_ions_matched_col` is 0). Keeps the relative order of
+    /// the remaining rows.
+    ///
+    /// Must be called before [`Self::set_loop_score_col`], like [`Self::retain_scored`].
+    ///
+    pub fn retain_with_matched_ions(&mut self) {
+        debug_assert!(
+            self.loop_score_col.is_none(),
+            "retain_with_matched_ions must be called before set_loop_score_col"
+        );
+
+        let keep: Vec<bool> = self
+            .ions_matched_col
+            .iter()
+            .zip(&self.msamanda_ions_matched_col)
+            .map(|(xcorr_matched, msamanda_matched)| *xcorr_matched > 0 && *msamanda_matched > 0)
+            .collect();
         self.retain_by_keep_mask(&keep);
     }
 
@@ -189,6 +217,7 @@ impl PsmColumns {
         retain_by_mask(&mut self.theoretical_mass_col, keep);
         retain_by_mask(&mut self.second_theoretical_mass_col, keep);
         retain_by_mask(&mut self.msamanda_col, keep);
+        retain_by_mask(&mut self.msamanda_ions_matched_col, keep);
     }
 
     pub fn len(&self) -> usize {
@@ -255,6 +284,10 @@ impl PsmColumns {
         &self.msamanda_col
     }
 
+    pub fn msamanda_ions_matched_col(&self) -> &[u64] {
+        &self.msamanda_ions_matched_col
+    }
+
     pub fn loop_score_col(&self) -> Option<&[f64]> {
         self.loop_score_col.as_deref()
     }
@@ -274,6 +307,7 @@ impl PsmColumns {
             + self.theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
             + self.second_theoretical_mass_col.capacity() * std::mem::size_of::<f64>()
             + self.msamanda_col.capacity() * std::mem::size_of::<f64>()
+            + self.msamanda_ions_matched_col.capacity() * std::mem::size_of::<u64>()
             + self
                 .loop_score_col
                 .as_ref()
@@ -389,9 +423,11 @@ impl PsmView {
                     return false;
                 }
                 if !filter.mass_error.is_unbounded()
-                    && !filter
-                        .mass_error
-                        .contains(Self::mass_error(columns, experimental_mass, idx))
+                    && !filter.mass_error.contains(Self::mass_error(
+                        columns,
+                        experimental_mass,
+                        idx,
+                    ))
                 {
                     return false;
                 }
@@ -522,7 +558,34 @@ mod tests {
             vec![f64::NAN, 210.0, f64::NAN],
             Some(vec![0.1, 0.99, 0.5]),
             vec![0.0, 0.0, 0.0],
+            vec![0, 0, 0],
         )
+    }
+
+    #[test]
+    fn test_retain_with_matched_ions() {
+        let mut peptides = PeptideArena::new();
+        for peptide in ["BOTH", "XCORR_ONLY", "MSAMANDA_ONLY", "NEITHER"] {
+            peptides.push(peptide);
+        }
+        let mut columns = PsmColumns::from_parts(
+            peptides,
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![10; 4],
+            vec![5, 5, 0, 0],
+            vec![100.0; 4],
+            vec![f64::NAN; 4],
+            None,
+            vec![1.0; 4],
+            vec![4, 0, 4, 0],
+        );
+
+        columns.retain_with_matched_ions();
+
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns.peptide(0), "BOTH");
+        assert_eq!(columns.xcorr_col(), &[1.0]);
+        assert_eq!(columns.msamanda_ions_matched_col(), &[4]);
     }
 
     #[test]

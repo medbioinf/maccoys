@@ -13,12 +13,13 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use maccoys_exchange_entities::results_api::{
-    ScoreHit as ScoreHitResponse, ScoreHits as ScoreHitsResponse, MsRun as MsRunResponse,
-    PsmCollection as PsmCollectionResponse, PsmCollectionTooLarge, PsmRow as PsmRowResponse,
-    ScoreKind, Search as SearchResponse, Spectrum as SpectrumResponse, SpectrumPeaks as SpectrumPeaksResponse,
-};
 use maccoys_exchange_entities::psm_columns::PsmView;
+use maccoys_exchange_entities::results_api::{
+    MsRun as MsRunResponse, PsmCollection as PsmCollectionResponse, PsmCollectionTooLarge,
+    PsmRow as PsmRowResponse, ScoreHit as ScoreHitResponse, ScoreHits as ScoreHitsResponse,
+    ScoreKind, Search as SearchResponse, Spectrum as SpectrumResponse,
+    SpectrumPeaks as SpectrumPeaksResponse,
+};
 use mzdata::{
     io::{MZFileReader, OffsetIndex, SpectrumSource},
     spectrum::{bindata::ArrayRetrievalError, SpectrumLike},
@@ -96,7 +97,9 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::SpectrumIdDecode(_) => StatusCode::BAD_REQUEST,
-            Self::SearchNotFound | Self::SpectrumNotFound | Self::PrecursorNotFound => StatusCode::NOT_FOUND,
+            Self::SearchNotFound | Self::SpectrumNotFound | Self::PrecursorNotFound => {
+                StatusCode::NOT_FOUND
+            }
             Self::Io(_)
             | Self::Join(_)
             | Self::Json(_)
@@ -249,7 +252,9 @@ impl ResultController {
 
         Ok((
             StatusCode::OK,
-            serde_json::to_string(&ScoreHitsResponse::new(uuid, score_kind, threshold, truncated, hits))?,
+            serde_json::to_string(&ScoreHitsResponse::new(
+                uuid, score_kind, threshold, truncated, hits,
+            ))?,
         )
             .into_response())
     }
@@ -300,8 +305,11 @@ impl ResultController {
     ) -> Result<Response, Error> {
         let spectrum_id = urlencoding::decode(&spectrum_id)?.to_string();
 
-        let spectrum_dir =
-            results_dir.join(create_dir_path_on_spectrum_level(&uuid, &ms_run, &spectrum_id));
+        let spectrum_dir = results_dir.join(create_dir_path_on_spectrum_level(
+            &uuid,
+            &ms_run,
+            &spectrum_id,
+        ));
 
         if !spectrum_dir.exists() {
             return Err(Error::SpectrumNotFound);
@@ -374,7 +382,11 @@ impl ResultController {
         let precursor_id = urlencoding::decode(precursor_id)?.to_string();
 
         let precursor_path = results_dir
-            .join(create_dir_path_on_spectrum_level(uuid, ms_run, &spectrum_id))
+            .join(create_dir_path_on_spectrum_level(
+                uuid,
+                ms_run,
+                &spectrum_id,
+            ))
             .join(format!("{}.parquet", precursor_id));
 
         if !precursor_path.exists() {
@@ -395,8 +407,7 @@ impl ResultController {
         headers: HeaderMap,
     ) -> Result<Response, Error> {
         let precursor_path =
-            Self::precursor_path(&results_dir, &uuid, &ms_run, &spectrum_id, &precursor_id)
-                .await?;
+            Self::precursor_path(&results_dir, &uuid, &ms_run, &spectrum_id, &precursor_id).await?;
 
         let max_size = headers
             .get(MAX_SIZE_HEADER)
@@ -426,13 +437,8 @@ impl ResultController {
         let scan_id = psms.scan_id().to_string();
         let experimental_mass = psms.experimental_mass();
 
-        let response = PsmCollectionResponse::new(
-            scan_id,
-            mz,
-            charge,
-            experimental_mass,
-            psms.into_columns(),
-        );
+        let response =
+            PsmCollectionResponse::new(scan_id, mz, charge, experimental_mass, psms.into_columns());
 
         Ok((
             StatusCode::OK,
@@ -451,8 +457,7 @@ impl ResultController {
         Query(query): Query<DownloadQuery>,
     ) -> Result<Response, Error> {
         let precursor_path =
-            Self::precursor_path(&results_dir, &uuid, &ms_run, &spectrum_id, &precursor_id)
-                .await?;
+            Self::precursor_path(&results_dir, &uuid, &ms_run, &spectrum_id, &precursor_id).await?;
         let file_stem = format!("{}_{}", urlencoding::decode(&spectrum_id)?, precursor_id)
             .replace(['/', '\\', '"'], "_");
 
@@ -463,7 +468,10 @@ impl ResultController {
                 Ok((
                     StatusCode::OK,
                     [
-                        (header::CONTENT_TYPE, "application/vnd.apache.parquet".to_string()),
+                        (
+                            header::CONTENT_TYPE,
+                            "application/vnd.apache.parquet".to_string(),
+                        ),
                         (
                             header::CONTENT_DISPOSITION,
                             format!("attachment; filename=\"{file_stem}.parquet\""),
