@@ -18,6 +18,8 @@ pub enum IdentificationError {
     MutexLockError(String),
     #[error("Unable to convert PSMs to parquet file: {0}")]
     ParquetConversionError(Box<crate::peptide_spectrum_match::Error>),
+    #[error("No PSMs left to score (e.g. all PSMs were below the score threshold)")]
+    NoPsms,
     #[error("Scaling feature is empty")]
     RobustScaling,
     #[error("Search parameters not found in storage.")]

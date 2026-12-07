@@ -90,6 +90,29 @@ where
             stop_flag,
         }
     }
+
+    /// Counts a failed precursor as finished and, if that completes the search, cleans up the
+    /// search's counters (mirrors what the publication task does after a result is written).
+    /// Storage failures are only logged, since this task must not feed its own queue.
+    ///
+    /// # Arguments
+    /// * `uuid` - UUID of the search
+    ///
+    async fn finish_failed_precursor(&self, uuid: &str) {
+        if let Err(e) = self.storage.increase_finished_spectrum_count(uuid).await {
+            error!("Error increasing finished spectrum count: {:?}", e);
+            return;
+        }
+        match self.storage.is_search_finished(uuid).await {
+            Ok(true) => {
+                if let Err(e) = self.storage.cleanup_search(uuid).await {
+                    error!("Error cleaning up finished search {}: {:?}", uuid, e);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => error!("Error checking whether search {} is finished: {:?}", uuid, e),
+        }
+    }
 }
 
 /// Standalone entrypoint used by the `maccoys pipeline error` CLI command; always talks to
@@ -249,6 +272,12 @@ where
             .await
         {
             error!("Error increasing error stage count: {:?}", e);
+        }
+
+        // A precursor which failed will never be published as a result, so it has to be counted
+        // as finished here. Otherwise the search never reaches `total == finished`.
+        if message.precursor().is_some() {
+            self.finish_failed_precursor(message.uuid()).await;
         }
     }
 }

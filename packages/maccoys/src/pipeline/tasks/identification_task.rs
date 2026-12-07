@@ -262,6 +262,32 @@ impl
     }
 }
 
+impl<S, I, P, E> IdentificationTask<S, I, P, E>
+where
+    S: PipelineStorage + Send + Sync + 'static,
+    I: PipelineQueue<IdentificationMessage> + Send + Sync + 'static,
+    P: PipelineQueue<PublicationMessage> + Send + Sync + 'static,
+    E: PipelineQueue<ErrorMessage> + Send + Sync + 'static,
+{
+    /// Reports a deterministic failure of this message (e.g. a precursor or a feature the
+    /// scoring cannot handle) and removes it from the identification queue.
+    ///
+    /// The message must be acknowledged: otherwise the queue server redelivers it after the
+    /// message timeout, it fails the same way again, and the poison message permanently
+    /// occupies a slot of the (capacity-bound) identification queue, eventually blocking search
+    /// space generation. Failures which may be transient (e.g. fetching the search parameters)
+    /// must not use this and stay unacknowledged for redelivery.
+    ///
+    /// # Arguments
+    /// * `message_id` - ID of the identification message in the identification queue
+    /// * `error_message` - Error message to forward to the error queue
+    ///
+    async fn fail_message(&self, message_id: &str, error_message: ErrorMessage) {
+        Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+        Self::ack_message(message_id, self.identification_queue.as_ref()).await;
+    }
+}
+
 impl<S, I, P, E> Task for IdentificationTask<S, I, P, E>
 where
     S: PipelineStorage + Send + Sync + 'static,
@@ -325,7 +351,7 @@ where
                 let error_message =
                     message.to_error_message(IdentificationError::InvalidPrecursor(e).into());
                 error!("{}", &error_message);
-                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                self.fail_message(&message_id, error_message).await;
                 return;
             }
         };
@@ -366,7 +392,7 @@ where
             Err(e) => {
                 let error_message = message.to_error_message(e.into());
                 error!("{}", &error_message);
-                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                self.fail_message(&message_id, error_message).await;
                 return;
             }
         };
@@ -380,7 +406,7 @@ where
         ) {
             let error_message = message.to_error_message(err.into());
             error!("{}", &error_message);
-            Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+            self.fail_message(&message_id, error_message).await;
             return;
         }
 
@@ -428,7 +454,7 @@ where
             Err((message, err)) => {
                 let error_message = message.to_error_message(err.into());
                 error!("{}", &error_message);
-                Self::enqueue_message(error_message, self.error_queue.as_ref()).await;
+                self.fail_message(&message_id, error_message).await;
                 return;
             }
         };
@@ -736,6 +762,7 @@ struct ScaledFeatureBuffer {
 
 impl ScaledFeatureBuffer {
     /// Creates the flat buffer with the given features and applies robust scaling (median, irq) to each features.
+    /// Features without any spread are scaled to zero instead of failing (see [`Self::robust_scaling`]).
     /// Some of the underlaying methods using Rayon to parralelize operation.
     ///
     pub fn new(features: &[&[f64]]) -> Result<Self, IdentificationError> {
@@ -745,6 +772,9 @@ impl ScaledFeatureBuffer {
 
         let dim = features.len();
         let len = features[0].len();
+        if len == 0 {
+            return Err(IdentificationError::NoPsms);
+        }
         let mut buffer = vec![f64::NAN; features.len() * len];
 
         for (feature_offset, feature) in features.iter().enumerate() {
@@ -784,19 +814,30 @@ impl ScaledFeatureBuffer {
         Some((quantile(0.25), quantile(0.50), quantile(0.75)))
     }
 
+    /// Scales by `(x - median) / IQR`. If the IQR is 0 the mean absolute deviation from the median
+    /// is used instead, and a constant feature is scaled to all zeros. Returns `None` only for
+    /// empty data.
+    ///
     fn robust_scaling(data: &[f64]) -> Option<Vec<f64>> {
         let mut data_clone = data.to_vec();
 
         let (q1, median, q3) = Self::quartiles(&mut data_clone)?;
-        let iqr = q3 - q1;
+        let mut scale = q3 - q1;
 
-        if iqr == 0.0 {
-            return None;
+        if scale == 0.0 {
+            // More than half of the values are identical (e.g. a ratio which is 0 for most PSMs),
+            // so the IQR collapses. Fall back to the mean absolute deviation from the median,
+            // which still reflects the outliers.
+            scale = data.par_iter().map(|v| (v - median).abs()).sum::<f64>() / data.len() as f64;
+        }
+        if scale == 0.0 {
+            // Constant feature: carries no information, centers to 0 for every point.
+            scale = 1.0;
         }
 
         data.par_iter()
             .zip(data_clone.par_iter_mut())
-            .for_each(|(value, target)| *target = (value - median) / iqr);
+            .for_each(|(value, target)| *target = (value - median) / scale);
 
         Some(data_clone)
     }
@@ -824,6 +865,36 @@ impl PointSource<f64> for ScaledFeatureBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_scaled_feature_buffer_zero_iqr() {
+        // IQR is 0 (most values identical) -> falls back to mean absolute deviation
+        let skewed = vec![0.0, 0.0, 0.0, 0.0, 4.0];
+        // Constant feature -> all zeros
+        let constant = vec![2.0; 5];
+        let other = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+
+        let buffer =
+            ScaledFeatureBuffer::new(&[skewed.as_slice(), constant.as_slice(), other.as_slice()])
+                .unwrap();
+
+        assert!(buffer.buffer.iter().all(|v| v.is_finite()));
+        // skewed: mad = 0.8 -> outlier at 5.0, rest 0
+        assert_eq!(buffer.point(0).unwrap()[0], 0.0);
+        assert!((buffer.point(4).unwrap()[0] - 5.0).abs() < 1e-12);
+        for i in 0..5 {
+            assert_eq!(buffer.point(i).unwrap()[1], 0.0);
+        }
+    }
+
+    #[test]
+    fn test_scaled_feature_buffer_empty() {
+        let empty: Vec<f64> = Vec::new();
+        assert!(matches!(
+            ScaledFeatureBuffer::new(&[empty.as_slice()]),
+            Err(IdentificationError::NoPsms)
+        ));
+    }
 
     #[test]
     fn test_scaled_feature_buffer() {
@@ -854,7 +925,7 @@ mod tests {
             3.0093457943925235,
         ];
 
-        // Round to avoud floating point precision errors
+        // Round to avoid floating point precision errors
         assert_eq!(
             sclaed_feature_buffer
                 .buffer
