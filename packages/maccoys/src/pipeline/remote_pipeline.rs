@@ -56,7 +56,6 @@ impl RemotePipeline {
     /// # Arguments
     /// * `base_url` - Base URL of the remote pipeline
     /// * `search_parameters_path` - Path to the search parameters file
-    /// * `comet_params_path` - Path to the Comet parameters file
     /// * `mzml_file_paths` - Paths to the mzML files
     /// * `ptms_path` - Optional path to the PTMs file
     /// * `tui` - Optional TUI handle to show progress as gauges instead of log lines

@@ -299,12 +299,11 @@ impl RemotePipelineWebApi {
     ///
     /// ### Body
     /// * `mzml_*` - Every fields starting with `mzml_` is considered as a mzML file
-    /// * `search_parameters` - Search parameters in TOML format (section `search_parameters` from the configuration file without the section name)
-    /// * `xcorr_config` - Comet parameter file
+    /// * `search_params` - Search parameters in TOML format (section `search_parameters` from the configuration file without the section name)
     /// * `ptms` - CSV file containing PTMs
     ///
     /// ## Response
-    /// ```
+    /// ```text
     /// ae2439d1-7940-4b43-b96e-444a1e99e78d
     /// ```
     ///
