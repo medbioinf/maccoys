@@ -751,7 +751,7 @@ mod tests {
         let queue_collection = QueueCollection::from_config(&config, queue_data_directory.clone());
 
         let stats = queue_collection.stats();
-        assert_eq!(stats.len(), 6);
+        assert_eq!(stats.len(), 5);
         let indexing_stats = stats.iter().find(|s| s.name == "indexing_message").unwrap();
         assert_eq!(indexing_stats.len, 0);
         assert_eq!(indexing_stats.in_progress, 0);

@@ -1,6 +1,6 @@
 use std::{num::NonZeroUsize, ops::Deref, path::PathBuf, time::Duration};
 
-use mzscoring::msamanda::score::Configuration as MsAmandaConfiguration;
+use mzscoring::msamanda::configuration::Configuration as MsAmandaConfiguration;
 use mzscoring::xcorr::configuration::Configuration as XcorrConfiguration;
 
 pub const INDEXING_QUEUE_KEY: &str = "index";
@@ -54,12 +54,12 @@ pub struct SearchParameters {
     /// If true the FASTA files will be kept
     pub keep_fasta_files: bool,
 
-    pub xcorr: XcorrConfiguration,
+    pub xcorr: XcorrConfiguration<'static>,
 
     /// Not wired into the identification task yet; defaulted so existing configs that
     /// predate this field still deserialize.
     #[serde(default)]
-    pub msamanda: MsAmandaConfiguration,
+    pub msamanda: MsAmandaConfiguration<'static>,
 }
 
 impl SearchParameters {

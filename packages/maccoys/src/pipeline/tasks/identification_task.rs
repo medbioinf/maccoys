@@ -14,14 +14,13 @@ use mzcore::{
 use mzdata::{spectrum::Precursor, Spectrum};
 use mzscoring::{
     msamanda::{
+        configuration::Configuration as MsAmandaConfiguration,
         deconvolution::{
             deisotope_spectrum, Spectrum as MsAmandaSpectrum, Tolerance as DeisotopeTolerance,
         },
-        score::{FinalizedConfiguration as FinalizedMsAmandaConfiguration, MSAmanda},
+        score::MSAmanda,
     },
-    xcorr::{
-        configuration::FinalizedConfiguration as FinalizedXcorrConfiguration, fast_xcorr::FastXcorr,
-    },
+    xcorr::{configuration::Configuration as XcorrConfiguration, fast_xcorr::FastXcorr},
 };
 use ordered_float::OrderedFloat;
 use rayon::{
@@ -379,8 +378,8 @@ where
         let peptides_len = search_space.len();
 
         let mut psms = match run_identification(
-            &FinalizedXcorrConfiguration::from(self.current_search_params.xcorr.clone()),
-            &FinalizedMsAmandaConfiguration::from(self.current_search_params.msamanda.clone()),
+            &self.current_search_params.xcorr,
+            &self.current_search_params.msamanda,
             message.spectrum_id(),
             message.spectrum(),
             &precursor,
@@ -504,8 +503,8 @@ impl DeisotopeTolerance for FragmentToleranceAdapter<'_> {
 /// Runs Xcorr and MS Amanda search with the given parameters.
 ///
 /// # Arguments
-/// * `xcorr_config` - Finalized Xcorr configuration
-/// * `msamanda_config` - Finalized MS Amanda configuration
+/// * `xcorr_config` - Xcorr configuration
+/// * `msamanda_config` - MS Amanda configuration
 /// * `scan_id` - Scan ID
 /// * `spectrum` - The experimental spectrum to score against (must carry exactly one precursor
 ///   with exactly one selected ion reporting a charge)
@@ -517,8 +516,8 @@ impl DeisotopeTolerance for FragmentToleranceAdapter<'_> {
 ///
 #[allow(clippy::too_many_arguments)]
 pub fn run_identification(
-    xcorr_config: &FinalizedXcorrConfiguration,
-    msamanda_config: &FinalizedMsAmandaConfiguration,
+    xcorr_config: &XcorrConfiguration,
+    msamanda_config: &MsAmandaConfiguration,
     scan_id: &str,
     spectrum: &Spectrum,
     precursor: &Precursor,

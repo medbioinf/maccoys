@@ -1041,10 +1041,6 @@ mod tests {
             spectrum::SpectrumLike,
             MZReader,
         };
-        use mzscoring::{
-            msamanda::score::FinalizedConfiguration as FinalizedMsAmandaConfiguration,
-            xcorr::configuration::FinalizedConfiguration as FinalizedXcorrConfiguration,
-        };
         use parquet::file::reader::FileReader;
 
         use crate::{
@@ -1119,8 +1115,8 @@ mod tests {
             .build()
             .unwrap();
         let mut psms = crate::pipeline::tasks::identification_task::run_identification(
-            &FinalizedXcorrConfiguration::from(search_params.xcorr.clone()),
-            &FinalizedMsAmandaConfiguration::from(search_params.msamanda.clone()),
+            &search_params.xcorr,
+            &search_params.msamanda,
             scan_id,
             &spectrum,
             &metadata.precursor,

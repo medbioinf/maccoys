@@ -16,6 +16,8 @@ bin_size = 0.02
 bin_offset = 0.0
 use_flanking_peaks = true
 minimum_intensity = 0.0
+
+[search_parameters.xcorr.fragments]
 max_fragment_charge = 3
 ions = ["B", "Y"]
 use_neutral_loss_ions = false
