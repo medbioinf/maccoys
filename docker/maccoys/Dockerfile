@@ -1,4 +1,4 @@
-FROM rust:1.95 AS build-stage
+FROM rust:1.100 AS build-stage
 
 WORKDIR /usr/src/maccoys
 COPY . .
