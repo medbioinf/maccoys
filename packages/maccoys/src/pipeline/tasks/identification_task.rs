@@ -5,7 +5,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
-use local_outlier_probabilities::{local_outlier_probabilities, PointSource};
+use local_outlier_probabilities::{local_outlier_probabilities, point_source::PointSource};
 use metrics::counter;
 use mzcore::{
     quantities::Tolerance,
