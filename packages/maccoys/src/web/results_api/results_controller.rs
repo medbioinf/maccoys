@@ -520,6 +520,12 @@ impl ResultController {
     }
 }
 
+/// Decodes a result directory name back to the original ms-run name / spectrum ID, falling back
+/// to the raw directory name if it is not a valid encoding.
+fn decode_dir_name(dir_name: &str) -> String {
+    decode_path_component(dir_name).unwrap_or_else(|_| dir_name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
